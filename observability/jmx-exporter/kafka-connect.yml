@@ -1,0 +1,57 @@
+# jmx_exporter rules for Kafka Connect distributed workers.
+# Output prefix: kafka_connect_*
+
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+
+rules:
+  # Connector + task state: status (running=1, paused=2, failed=3, ...)
+  # connector-metrics has connector= label
+  - pattern: kafka.connect<type=connector-metrics, connector=(.+)><>(connector-class|connector-version|connector-type|status)
+    name: kafka_connect_connector_metric
+    type: UNTYPED
+    labels:
+      connector: "$1"
+      attribute: "$2"
+
+  # Connector task state per task
+  - pattern: kafka.connect<type=connector-task-metrics, connector=(.+), task=(.+)><>(status|status-unassigned|status-running|status-paused|status-failed|status-destroyed)
+    name: kafka_connect_task_$3
+    type: GAUGE
+    labels:
+      connector: "$1"
+      task: "$2"
+
+  # Source connector throughput / poll latency
+  - pattern: kafka.connect<type=source-task-metrics, connector=(.+), task=(.+)><>(source-record-poll-rate|source-record-write-rate|source-record-active-count)
+    name: kafka_connect_source_$3
+    type: GAUGE
+    labels:
+      connector: "$1"
+      task: "$2"
+
+  # Sink connector throughput
+  - pattern: kafka.connect<type=sink-task-metrics, connector=(.+), task=(.+)><>(sink-record-read-rate|sink-record-send-rate|sink-record-active-count|partition-count)
+    name: kafka_connect_sink_$3
+    type: GAUGE
+    labels:
+      connector: "$1"
+      task: "$2"
+
+  # Errors per connector task (DLQ traffic, total record errors, retries)
+  - pattern: kafka.connect<type=task-error-metrics, connector=(.+), task=(.+)><>(total-record-errors|total-record-failures|total-records-skipped|total-retries|deadletterqueue-produce-requests)
+    name: kafka_connect_task_errors_$3
+    type: GAUGE
+    labels:
+      connector: "$1"
+      task: "$2"
+
+  # Worker rebalance + connector counts
+  - pattern: kafka.connect<type=connect-worker-metrics><>(connector-count|task-count|connector-startup-attempts-total|connector-startup-success-total|connector-startup-failure-total|task-startup-attempts-total|task-startup-success-total|task-startup-failure-total)
+    name: kafka_connect_worker_$1
+    type: GAUGE
+
+  # JVM
+  - pattern: java.lang<type=Memory><HeapMemoryUsage>(\w+)
+    name: jvm_memory_heap_$1_bytes
+    type: GAUGE

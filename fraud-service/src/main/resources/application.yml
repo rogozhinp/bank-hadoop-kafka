@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: fraud-service
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    streams:
+      application-id: fraud-service
+      properties:
+        processing.guarantee: exactly_once_v2
+        replication.factor: 3
+        num.standby.replicas: 1
+        # Suppress emits on stream-time advance; with read_committed the
+        # source-side aborted txns are skipped (matches sanctions-service
+        # producing trades.screened.v1 transactionally).
+        isolation.level: read_committed
+        schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8085}
+        specific.avro.reader: true
+        commit.interval.ms: 1000
+
+fx:
+  topics:
+    screened-trades: ${TOPIC_TRADES_SCREENED:trades.screened.v1}
+    alerts: ${TOPIC_ALERTS:alerts.v1}
+  fraud:
+    # Sliding-window size: any rolling 5-minute interval per counterparty.
+    window-size: PT5M
+    # Late events within `grace` of windowEnd still update the aggregate;
+    # past grace they're dropped (visible via Streams JMX
+    # late-record-drop-rate).
+    grace: PT30S
+    # USD threshold above which a closed window emits a FraudAlert.
+    threshold-usd: 10000000
+
+server:
+  port: 8084
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus
+  metrics:
+    tags:
+      application: fraud-service
+  prometheus:
+    metrics:
+      export:
+        enabled: true

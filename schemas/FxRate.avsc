@@ -1,0 +1,14 @@
+{
+  "namespace": "com.bank.fx.events",
+  "type": "record",
+  "name": "FxRate",
+  "fields": [
+    { "name": "pair", "type": "string" },
+    { "name": "rate",
+      "type": { "type": "bytes", "logicalType": "decimal", "precision": 18, "scale": 8 } },
+    { "name": "validFrom",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    { "name": "validTo",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } }
+  ]
+}

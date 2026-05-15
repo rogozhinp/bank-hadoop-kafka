@@ -1,0 +1,275 @@
+name: fx-stack
+
+# Kafka 3-broker cluster in KRaft combined mode (controller + broker on each node).
+# No ZooKeeper for Kafka. The single ZooKeeper service here is ONLY for HBase
+# (HBase 2.5.x still requires ZK).
+#
+# Hadoop (HDFS + YARN + Hive + HBase) lives in docker-compose.hadoop.yml.
+# Bring everything up with:
+#   docker compose -f docker-compose.yml -f docker-compose.hadoop.yml up -d
+#
+# Bring just Kafka stack up:
+#   docker compose up -d
+
+networks:
+  fx-net:
+    driver: bridge
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  zookeeper-hbase-data:
+  zookeeper-hbase-datalog:
+  connect-plugins:
+
+x-kafka-common: &kafka-common
+  image: apache/kafka:3.7.0
+  networks: [fx-net]
+  restart: unless-stopped
+  # The volumes list cannot be inherited via the merge anchor without each
+  # broker overriding it (volumes is a list, not a mapping), so volumes -- and
+  # the jmx-exporter mount alongside the data volume -- are declared per
+  # broker below.
+  environment: &kafka-common-env
+    KAFKA_PROCESS_ROLES: "controller,broker"
+    KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-broker-1:9093,2@kafka-broker-2:9093,3@kafka-broker-3:9093"
+    # Three listeners: CONTROLLER (KRaft quorum), PLAINTEXT (in-cluster broker
+    # gossip + intra-fx-net clients on kafka-broker-N:9092) and EXTERNAL
+    # (host-side clients on localhost:9092/9192/9292). The EXTERNAL listener's
+    # advertised address is set per-broker so the metadata returned to host
+    # clients points at a host-reachable hostname:port.
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+    KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+    KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    # CLUSTER_ID must be the same on all 3 brokers. Any 22-char base64 string.
+    # Regenerate fresh:
+    #   docker run --rm apache/kafka:3.7.0 /opt/kafka/bin/kafka-storage.sh random-uuid
+    CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    # Each broker overrides KAFKA_OPTS below to set a unique javaagent port.
+
+services:
+  # ---------------------------------------------------------------------------
+  # ZooKeeper — for HBase only. Kafka uses KRaft.
+  # ---------------------------------------------------------------------------
+  zookeeper-hbase:
+    image: zookeeper:3.9
+    container_name: zookeeper-hbase
+    networks: [fx-net]
+    restart: unless-stopped
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: "server.1=zookeeper-hbase:2888:3888;2181"
+      ZOO_4LW_COMMANDS_WHITELIST: "srvr,mntr,ruok,stat,conf"
+    ports:
+      - "2181:2181"
+    volumes:
+      - zookeeper-hbase-data:/data
+      - zookeeper-hbase-datalog:/datalog
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep -q imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # ---------------------------------------------------------------------------
+  # Kafka KRaft cluster (3 brokers, combined controller+broker)
+  # ---------------------------------------------------------------------------
+  kafka-broker-1:
+    <<: *kafka-common
+    container_name: kafka-broker-1
+    hostname: kafka-broker-1
+    environment:
+      <<: *kafka-common-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-broker-1:9092,EXTERNAL://localhost:9092"
+      KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7071:/opt/jmx-exporter/kafka-broker.yml"
+    ports:
+      - "9092:19092"
+      - "7071:7071"
+    volumes:
+      - kafka-1-data:/var/lib/kafka/data
+      - ./observability/jmx-exporter:/opt/jmx-exporter:ro
+    healthcheck:
+      test: ["CMD-SHELL", "KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  kafka-broker-2:
+    <<: *kafka-common
+    container_name: kafka-broker-2
+    hostname: kafka-broker-2
+    environment:
+      <<: *kafka-common-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-broker-2:9092,EXTERNAL://localhost:9192"
+      KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7072:/opt/jmx-exporter/kafka-broker.yml"
+    ports:
+      - "9192:19092"
+      - "7072:7072"
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+      - ./observability/jmx-exporter:/opt/jmx-exporter:ro
+    healthcheck:
+      test: ["CMD-SHELL", "KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  kafka-broker-3:
+    <<: *kafka-common
+    container_name: kafka-broker-3
+    hostname: kafka-broker-3
+    environment:
+      <<: *kafka-common-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-broker-3:9092,EXTERNAL://localhost:9292"
+      KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7073:/opt/jmx-exporter/kafka-broker.yml"
+    ports:
+      - "9292:19092"
+      - "7073:7073"
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+      - ./observability/jmx-exporter:/opt/jmx-exporter:ro
+    healthcheck:
+      test: ["CMD-SHELL", "KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Schema Registry (Confluent CE) — Avro schemas, BACKWARD compatibility
+  # ---------------------------------------------------------------------------
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    container_name: schema-registry
+    hostname: schema-registry
+    networks: [fx-net]
+    restart: unless-stopped
+    depends_on:
+      kafka-broker-1: { condition: service_healthy }
+      kafka-broker-2: { condition: service_healthy }
+      kafka-broker-3: { condition: service_healthy }
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: "http://0.0.0.0:8085"
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: "PLAINTEXT://kafka-broker-1:9092,PLAINTEXT://kafka-broker-2:9092,PLAINTEXT://kafka-broker-3:9092"
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC: "_schemas"
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 3
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: "BACKWARD"
+      SCHEMA_REGISTRY_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7074:/opt/jmx-exporter/schema-registry.yml"
+    volumes:
+      - ./observability/jmx-exporter:/opt/jmx-exporter:ro
+    ports:
+      - "8085:8085"
+      - "7074:7074"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8085/subjects >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Kafka Connect (distributed, 2 workers)
+  # Plugins (Debezium PostgreSQL + HDFS3 sink) installed at startup.
+  # ---------------------------------------------------------------------------
+  kafka-connect-1: &connect
+    image: confluentinc/cp-kafka-connect:7.6.0
+    container_name: kafka-connect-1
+    hostname: kafka-connect-1
+    networks: [fx-net]
+    restart: unless-stopped
+    depends_on:
+      schema-registry: { condition: service_healthy }
+    volumes:
+      - connect-plugins:/usr/share/confluent-hub-components
+      - ./observability/jmx-exporter:/opt/jmx-exporter:ro
+    environment: &connect-env
+      CONNECT_BOOTSTRAP_SERVERS: "kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092"
+      CONNECT_GROUP_ID: "fx-connect-cluster"
+      CONNECT_CONFIG_STORAGE_TOPIC: "_connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "_connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "_connect-status"
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_KEY_CONVERTER: "io.confluent.connect.avro.AvroConverter"
+      CONNECT_VALUE_CONVERTER: "io.confluent.connect.avro.AvroConverter"
+      CONNECT_KEY_CONVERTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8085"
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8085"
+      CONNECT_INTERNAL_KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_INTERNAL_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components"
+      CONNECT_REST_ADVERTISED_HOST_NAME: "kafka-connect-1"
+      CONNECT_LOG4J_ROOT_LOGLEVEL: "INFO"
+      # HDFS3 sink (SLC-17): identify the connector's HDFS client as `root` so
+      # writes under /fx/raw (created by scripts/hdfs-bootstrap.sh) succeed.
+      # The Hadoop pseudo-cluster (docker-compose.hadoop.yml) runs its daemons
+      # as root, so /fx is owned by root after bootstrap.
+      HADOOP_USER_NAME: "root"
+      # kafka-connect-1 keeps the default KAFKA_OPTS here; kafka-connect-2
+      # overrides via the merge anchor below to use a different port.
+      KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7075:/opt/jmx-exporter/kafka-connect.yml"
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        if [ ! -d /usr/share/confluent-hub-components/debezium-debezium-connector-postgresql ]; then
+          confluent-hub install --no-prompt debezium/debezium-connector-postgresql:2.7.0
+        fi
+        if [ ! -d /usr/share/confluent-hub-components/confluentinc-kafka-connect-hdfs3 ]; then
+          confluent-hub install --no-prompt confluentinc/kafka-connect-hdfs3:1.1.27
+        fi
+        exec /etc/confluent/docker/run
+    ports:
+      - "8083:8083"
+      - "7075:7075"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8083/connectors >/dev/null"]
+      interval: 20s
+      timeout: 5s
+      retries: 15
+
+  kafka-connect-2:
+    <<: *connect
+    container_name: kafka-connect-2
+    hostname: kafka-connect-2
+    environment:
+      <<: *connect-env
+      CONNECT_REST_ADVERTISED_HOST_NAME: "kafka-connect-2"
+      KAFKA_OPTS: "-javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=7076:/opt/jmx-exporter/kafka-connect.yml"
+    ports:
+      - "8183:8083"
+      - "7076:7076"
+
+  # ---------------------------------------------------------------------------
+  # Kafka UI (optional but handy) — provectuslabs/kafka-ui
+  # http://localhost:8086 — topics, consumers, schemas, Connect status
+  # ---------------------------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    networks: [fx-net]
+    restart: unless-stopped
+    depends_on:
+      schema-registry: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "fx-primary"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092"
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: "http://schema-registry:8085"
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: "fx-connect"
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: "http://kafka-connect-1:8083"
+    ports:
+      - "8086:8080"

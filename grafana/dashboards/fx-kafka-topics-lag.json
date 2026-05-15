@@ -1,0 +1,48 @@
+{
+  "uid": "fx-kafka-topics-lag",
+  "title": "FX — Kafka Topics + Consumer Lag",
+  "tags": ["fx", "kafka"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Bytes in / sec by topic",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (topic) (kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate{topic!=\"\"})",
+        "legendFormat": "{{topic}}"
+      }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Messages in / sec by topic",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (topic) (kafka_server_brokertopicmetrics_messagesinpersec_oneminuterate{topic!=\"\"})",
+        "legendFormat": "{{topic}}"
+      }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Log size by topic (bytes)",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (topic) (kafka_log_size)",
+        "legendFormat": "{{topic}}"
+      }]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Consumer lag (records, from Spring micrometer)",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (application, client_id, topic, partition) (kafka_consumer_fetch_manager_records_lag)",
+        "legendFormat": "{{application}} {{topic}}-{{partition}}"
+      }],
+      "description": "Per-partition lag from the Spring Kafka micrometer binding. Sums to 0 when consumers are caught up."
+    }
+  ]
+}

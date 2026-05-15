@@ -1,0 +1,72 @@
+Это требования из позиции (Bank International Financing — Big Data team):
+
+Мы строим платформу обработки и аналитики международных финансовых транзакций
+(FX-сделки, межбанковские расчёты, торговое финансирование). Поток — миллионы
+сообщений в день, требуется хранить «сырьё» 7+ лет для регуляторов, считать
+агрегаты ночными батчами и одновременно выдавать стрим алёртов в near-real-time.
+
+Ищем Java-разработчика с опытом распределённых систем (Kafka + Hadoop экосистема),
+который любит сложные топологии, exactly-once семантику и оптимизацию батч-джобов.
+
+Технологический стек:
+- Java 21 (Spring Boot 3.3+) для backend микросервисов
+- Apache Kafka 3.7+ (KRaft mode, без ZooKeeper) — основная шина событий
+- Confluent Schema Registry + Avro — версионирование схем
+- Kafka Streams — stateful обработка (joins, windows, GlobalKTable)
+- Kafka Connect — Debezium CDC source + HDFS sink
+- MirrorMaker 2 — мульти-региональная репликация
+- Apache Hadoop 3.3+ (HDFS + YARN) — холодное хранилище и батч-аналитика
+- Apache Hive 3+ — SQL-аналитика поверх HDFS (Parquet/ORC)
+- Apache HBase 2+ — быстрый key-value lookup поверх HDFS
+- Apache Spark 3.5+ on YARN — ETL и регуляторные отчёты
+- Apache ZooKeeper — координация HBase
+- PostgreSQL 17 (brew, локально) — операционная БД источник CDC
+- Docker / docker-compose для всей Hadoop-экосистемы и Kafka cluster
+- Jenkins multibranch — CI/CD
+
+Обязанности:
+- разработка producer/consumer микросервисов на Spring Kafka
+- проектирование топологий Kafka Streams (joins, windows, exactly-once)
+- настройка Kafka Connect: Debezium source, HDFS3 sink connector
+- проектирование схем партиционирования Hive/HBase, row key design
+- написание Spark-джобов для регуляторных отчётов
+- оптимизация Hive-запросов (partitioning, bucketing, predicate pushdown,
+  vectorization, ORC vs Parquet)
+- работа с HDFS на низком уровне (репликация, block size, balancer)
+- настройка YARN capacity scheduler / fair scheduler
+- multi-cluster Kafka репликация через MirrorMaker 2
+
+Цель лабораторной (5 часов):
+Построить мини-платформу обработки FX-сделок, в которой:
+1. Сделки приходят через REST в trade-service → Kafka.
+2. Стримовый pipeline (Kafka Streams) обогащает сделки FX-курсами и счетом
+   контрагента, пропускает через sanctions screening, считает скользящие окна
+   объёмов для fraud detection.
+3. Kafka Connect HDFS sink сбрасывает сырые и обогащённые события в HDFS
+   в Parquet с партиционированием по дате/часу.
+4. Spark batch job ночью считает агрегаты по контрагентам и пишет в Hive.
+5. HBase хранит профили контрагентов и предрасчёты для O(ms) lookup из
+   transaction-service.
+6. Debezium CDC из PostgreSQL → Kafka → Hadoop как референс-данные.
+7. MirrorMaker 2 реплицирует критичные топики на DR-кластер.
+
+Изучить глубоко:
+- HDFS внутренности: NameNode, DataNode, replication factor, block size,
+  rack awareness, federation, HA через QJM, balancer
+- YARN: RM/NM/AM, capacity vs fair scheduler, container sizing
+- MapReduce руками: custom Mapper/Reducer/Partitioner/Combiner
+- Hive: managed vs external tables, partitioning, bucketing, ORC vs Parquet,
+  predicate pushdown, vectorization, tez vs MR engine
+- HBase: row key design, column families, region splits, Bloom filters,
+  compactions (major/minor), HFiles, MemStore
+- Spark on YARN: executors, partitions, shuffle, broadcast joins,
+  persistence levels, RDD vs DataFrame vs Dataset
+- Kafka KRaft (без ZooKeeper), controller quorum
+- Kafka Streams: KStream vs KTable vs GlobalKTable, windowing (tumbling,
+  hopping, session, sliding), state stores, RocksDB, exactly-once v2
+- Kafka Connect distributed mode, SMTs, dead letter queue
+- Schema Registry: backward/forward/full compatibility, Avro evolution
+- MirrorMaker 2: source/target/replication policies, offset translation
+- Producer transactions, idempotent producer, fencing
+- Consumer offset management, isolation.level=read_committed
+- Topic compaction, tombstones, log.cleaner internals

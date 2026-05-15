@@ -1,0 +1,16 @@
+{
+  "namespace": "com.bank.fx.events",
+  "type": "record",
+  "name": "Trade",
+  "fields": [
+    { "name": "id", "type": "string" },
+    { "name": "counterpartyId", "type": "long" },
+    { "name": "pair", "type": "string" },
+    { "name": "amount",
+      "type": { "type": "bytes", "logicalType": "decimal", "precision": 18, "scale": 4 } },
+    { "name": "side",
+      "type": { "type": "enum", "name": "Side", "symbols": ["BUY", "SELL"] } },
+    { "name": "submittedAt",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } }
+  ]
+}

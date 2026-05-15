@@ -1,0 +1,67 @@
+# jmx_exporter rules for Apache Kafka brokers (3.7).
+# Adapted from the upstream confluentinc/jmx-monitoring-stacks rules,
+# trimmed to the metrics our Grafana dashboards actually plot — keeps the
+# /metrics payload small (helps Prometheus scrape time and storage).
+#
+# Output prefix: kafka_*
+
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+
+rules:
+  # Broker request rate / latency / size, per request type
+  - pattern: kafka.network<type=RequestMetrics, name=(RequestsPerSec|TotalTimeMs|RequestBytes|ResponseSendTimeMs|ResponseQueueTimeMs|RequestQueueTimeMs|LocalTimeMs|RemoteTimeMs), request=(.+)><>(Count|Mean|95thPercentile|99thPercentile)
+    name: kafka_network_request_$1_$3
+    type: GAUGE
+    labels:
+      request: "$2"
+
+  # Broker -> network throughput
+  - pattern: kafka.server<type=BrokerTopicMetrics, name=(BytesInPerSec|BytesOutPerSec|MessagesInPerSec|FailedFetchRequestsPerSec|FailedProduceRequestsPerSec|TotalFetchRequestsPerSec|TotalProduceRequestsPerSec)><>(Count|OneMinuteRate)
+    name: kafka_server_brokertopicmetrics_$1_$2
+    type: GAUGE
+
+  # Per-topic in/out (lets us slice by topic in dashboards)
+  - pattern: kafka.server<type=BrokerTopicMetrics, name=(BytesInPerSec|BytesOutPerSec|MessagesInPerSec), topic=(.+)><>(Count|OneMinuteRate)
+    name: kafka_server_brokertopicmetrics_$1_$3
+    type: GAUGE
+    labels:
+      topic: "$2"
+
+  # Replication health: under-replicated, ISR, leader/partition counts
+  - pattern: kafka.server<type=ReplicaManager, name=(UnderReplicatedPartitions|PartitionCount|LeaderCount|OfflineReplicaCount|UnderMinIsrPartitionCount|AtMinIsrPartitionCount)><>Value
+    name: kafka_server_replicamanager_$1
+    type: GAUGE
+
+  # Controller (only one broker has Active=1; sum across cluster = 1)
+  - pattern: kafka.controller<type=KafkaController, name=ActiveControllerCount><>Value
+    name: kafka_controller_activecontrollercount
+    type: GAUGE
+
+  # Log size per topic+partition (useful to see hot partitions)
+  - pattern: kafka.log<type=Log, name=(Size|NumLogSegments), topic=(.+), partition=(.+)><>Value
+    name: kafka_log_$1
+    type: GAUGE
+    labels:
+      topic: "$2"
+      partition: "$3"
+
+  # Request handler thread pool idle ratio (low = saturated)
+  - pattern: kafka.server<type=KafkaRequestHandlerPool, name=RequestHandlerAvgIdlePercent><>OneMinuteRate
+    name: kafka_server_requesthandler_avgidle_oneminuterate
+    type: GAUGE
+
+  # JVM (built-in jmx_exporter rules cover these; left explicit for clarity)
+  - pattern: java.lang<type=Memory><HeapMemoryUsage>(\w+)
+    name: jvm_memory_heap_$1_bytes
+    type: GAUGE
+  - pattern: java.lang<type=GarbageCollector, name=(.+)><>CollectionCount
+    name: jvm_gc_collection_count
+    type: COUNTER
+    labels:
+      gc: "$1"
+  - pattern: java.lang<type=GarbageCollector, name=(.+)><>CollectionTime
+    name: jvm_gc_collection_time_ms
+    type: COUNTER
+    labels:
+      gc: "$1"

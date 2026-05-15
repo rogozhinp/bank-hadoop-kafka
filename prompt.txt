@@ -1,0 +1,10 @@
+I need to build bank-foreign finance distbibuted system to learn kafka and hadoop. 
+Give me plan and guide.txt to learn hadoop extensevely now and complex kafka topology.
+
+Like this: /Users/pavelrogozin/Documents/labs/distributed-systems/interview-prep/bank-foreign-finace-camunda-react
+
+tech stack:
+
+java 21, kafka
+
+create scrum folder and write stories and use-cases like this: /Users/pavelrogozin/Documents/labs/distributed-systems/potencial/dit-go/scrum

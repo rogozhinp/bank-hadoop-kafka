@@ -1,0 +1,56 @@
+spring:
+  application:
+    name: sanctions-service
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: sanctions-service
+      # Skip aborted transactional writes (e.g. an aborted upstream EOS attempt).
+      # Pairs with the upstream Streams + transactional producers in SLC-11/14.
+      isolation-level: read_committed
+      auto-offset-reset: earliest
+      # Offsets are committed via sendOffsetsToTransaction inside the
+      # consume-process-produce transaction — never via the consumer itself.
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.LongDeserializer
+      value-deserializer: io.confluent.kafka.serializers.KafkaAvroDeserializer
+      properties:
+        schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8085}
+        specific.avro.reader: true
+    producer:
+      acks: all
+      # transaction-id-prefix => Spring Kafka makes the producer factory
+      # transactional and the listener container will sendOffsetsToTransaction
+      # on each batch, atomically committing both writes (audit + screened) and
+      # the source-topic offsets.
+      transaction-id-prefix: sanctions-tx-
+      key-serializer: org.apache.kafka.common.serialization.LongSerializer
+      value-serializer: io.confluent.kafka.serializers.KafkaAvroSerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8085}
+        auto.register.schemas: false
+        use.latest.version: true
+
+fx:
+  topics:
+    enriched-trades: ${TOPIC_TRADES_ENRICHED:trades.enriched.v1}
+    screened-trades: ${TOPIC_TRADES_SCREENED:trades.screened.v1}
+    audit: ${TOPIC_AUDIT:audit.v1}
+
+server:
+  port: 8083
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus
+  metrics:
+    tags:
+      application: sanctions-service
+  prometheus:
+    metrics:
+      export:
+        enabled: true

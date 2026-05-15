@@ -1,0 +1,77 @@
+{
+  "uid": "fx-kafka-brokers",
+  "title": "FX — Kafka Brokers",
+  "tags": ["fx", "kafka"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Bytes in / sec (per broker)",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate{topic=\"\"}",
+        "legendFormat": "{{instance}}"
+      }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Bytes out / sec (per broker)",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_server_brokertopicmetrics_bytesoutpersec_oneminuterate{topic=\"\"}",
+        "legendFormat": "{{instance}}"
+      }]
+    },
+    {
+      "id": 3, "type": "stat", "title": "Under-replicated partitions",
+      "gridPos": {"x": 0, "y": 8, "w": 6, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"value": null, "color": "green"}, {"value": 1, "color": "red"}]}}},
+      "targets": [{
+        "expr": "sum(kafka_server_replicamanager_underreplicatedpartitions)",
+        "legendFormat": "URP"
+      }]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Active controllers (must be 1)",
+      "gridPos": {"x": 6, "y": 8, "w": 6, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"value": null, "color": "red"}, {"value": 1, "color": "green"}, {"value": 2, "color": "red"}]}}},
+      "targets": [{
+        "expr": "sum(kafka_controller_activecontrollercount)",
+        "legendFormat": "active"
+      }]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Total partitions per broker",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_server_replicamanager_partitioncount",
+        "legendFormat": "{{instance}}"
+      }]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Request handler idle ratio (low = saturated)",
+      "gridPos": {"x": 0, "y": 14, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_server_requesthandler_avgidle_oneminuterate",
+        "legendFormat": "{{instance}}"
+      }],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1}}
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Total time p99 by request type",
+      "gridPos": {"x": 12, "y": 14, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_network_request_totaltimems_99thpercentile",
+        "legendFormat": "{{instance}} {{request}}"
+      }]
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "uid": "fx-kafka-streams",
+  "title": "FX — Kafka Streams (enrichment + fraud)",
+  "tags": ["fx", "kafka", "streams"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "Process rate (records/s, by app)",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (application) (rate(kafka_stream_thread_processed_total[1m]))",
+        "legendFormat": "{{application}}"
+      }]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Process latency p95 (ms)",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "histogram_quantile(0.95, sum by (application, le) (rate(kafka_stream_thread_process_latency_seconds_bucket[1m]))) * 1000",
+        "legendFormat": "{{application}} p95"
+      }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Late record drop rate (per task)",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (application, task_id) (rate(kafka_stream_task_dropped_records_total[1m]))",
+        "legendFormat": "{{application}} task={{task_id}}"
+      }],
+      "description": "Late events past the suppression grace window. Should be 0 in steady state."
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "State store size (bytes)",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (application, store) (kafka_stream_state_size_bytes)",
+        "legendFormat": "{{application}} {{store}}"
+      }]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Suppression buffer (records, fraud-service)",
+      "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "kafka_stream_processor_node_suppression_emit_total{application=\"fraud-service\"}",
+        "legendFormat": "{{processor_node_id}}"
+      }],
+      "description": "Counts emissions out of the suppress() buffer; jumps as windows close."
+    }
+  ]
+}

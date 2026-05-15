@@ -1,0 +1,42 @@
+# jmx_exporter rules for HDFS NameNode and DataNode (Hadoop 3.3).
+# One file shared by both — Hadoop bean names disambiguate by `process` label.
+# Output prefix: hadoop_*
+
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+
+rules:
+  # NameNode: capacity + file count + missing/under-replicated blocks
+  - pattern: 'Hadoop<service=NameNode, name=FSNamesystem><>(CapacityTotal|CapacityUsed|CapacityRemaining|CapacityUsedNonDFS|FilesTotal|BlocksTotal|MissingBlocks|MissingReplOneBlocks|UnderReplicatedBlocks|CorruptBlocks|PendingReplicationBlocks|StaleDataNodes)'
+    name: hadoop_namenode_$1
+    type: GAUGE
+
+  # NameNode RPC
+  - pattern: 'Hadoop<service=NameNode, name=RpcActivityForPort(\d+)><>(NumOpenConnections|RpcQueueTimeAvgTime|RpcProcessingTimeAvgTime|CallQueueLength)'
+    name: hadoop_namenode_rpc_$2
+    type: GAUGE
+    labels:
+      port: "$1"
+
+  # DataNode: bytes read/written, xceiver count, block ops
+  - pattern: 'Hadoop<service=DataNode, name=DataNodeActivity-(.+)-(\d+)><>(BlocksRead|BlocksWritten|BytesRead|BytesWritten|RamDiskBlocksWrite|VolumeFailures)'
+    name: hadoop_datanode_$3
+    type: GAUGE
+    labels:
+      host: "$1"
+      port: "$2"
+
+  # DataNode FSDatasetState (capacity per node)
+  - pattern: 'Hadoop<service=DataNode, name=FSDatasetState-(.+)><>(Capacity|DfsUsed|Remaining|NumFailedVolumes)'
+    name: hadoop_datanode_fsdataset_$2
+    type: GAUGE
+    labels:
+      uuid: "$1"
+
+  # JVM (Hadoop)
+  - pattern: 'Hadoop<service=NameNode, name=JvmMetrics><>(MemHeapUsedM|MemHeapMaxM|MemNonHeapUsedM|GcCount|GcTimeMillis|ThreadsRunnable|ThreadsBlocked|ThreadsWaiting|ThreadsTimedWaiting)'
+    name: hadoop_namenode_jvm_$1
+    type: GAUGE
+  - pattern: 'Hadoop<service=DataNode, name=JvmMetrics><>(MemHeapUsedM|MemHeapMaxM|MemNonHeapUsedM|GcCount|GcTimeMillis)'
+    name: hadoop_datanode_jvm_$1
+    type: GAUGE

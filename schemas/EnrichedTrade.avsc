@@ -1,0 +1,14 @@
+{
+  "namespace": "com.bank.fx.events",
+  "type": "record",
+  "name": "EnrichedTrade",
+  "fields": [
+    { "name": "trade", "type": "com.bank.fx.events.Trade" },
+    { "name": "counterparty", "type": "com.bank.fx.events.Counterparty" },
+    { "name": "rate",
+      "type": { "type": "bytes", "logicalType": "decimal", "precision": 18, "scale": 8 } },
+    { "name": "valuationUsd",
+      "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 4 } },
+    { "name": "staleRate", "type": "boolean", "default": false }
+  ]
+}

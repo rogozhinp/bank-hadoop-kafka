@@ -1,0 +1,129 @@
+name: fx-stack
+
+# SLC-06 + SLC-23: DR Kafka cluster (3 KRaft brokers) + MirrorMaker 2 worker.
+#
+# Bring up alongside the primary stack:
+#   docker compose -f docker-compose.yml -f docker-compose.dr.yml up -d
+# (Add -f docker-compose.hadoop.yml and/or
+#       -f observability/docker-compose.observability.yml if you want them.)
+#
+# Joins the existing fx-stack_fx-net network so the MM2 worker can reach
+# both clusters by hostname (kafka-broker-N and kafka-dr-broker-N).
+#
+# Host port plan (avoids primary's 9092/9192/9292 + JMX 7071/7072/7073):
+#   kafka-dr-broker-1  PLAINTEXT  9392      jmx_exporter  7081
+#   kafka-dr-broker-2  PLAINTEXT  9492      jmx_exporter  7082
+#   kafka-dr-broker-3  PLAINTEXT  9592      jmx_exporter  7083
+# The DR brokers use distinct KAFKA_NODE_IDs (11/12/13) and a different
+# CLUSTER_ID from the primary -- KRaft refuses to format a metadata log
+# with a clashing cluster-id.
+
+networks:
+  fx-net:
+    external: true
+    name: fx-stack_fx-net
+
+volumes:
+  kafka-dr-1-data:
+  kafka-dr-2-data:
+  kafka-dr-3-data:
+
+x-kafka-dr-common: &kafka-dr-common
+  image: apache/kafka:3.7.0
+  networks: [fx-net]
+  restart: unless-stopped
+  environment: &kafka-dr-env
+    KAFKA_PROCESS_ROLES: "controller,broker"
+    KAFKA_CONTROLLER_QUORUM_VOTERS: "11@kafka-dr-broker-1:9093,12@kafka-dr-broker-2:9093,13@kafka-dr-broker-3:9093"
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+    KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+    KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    # Auto-create on; MM2 wants to create the mirror topics on demand if
+    # the operator hasn't pre-provisioned them on DR.
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    # Distinct cluster id from the primary's (any 22-char base64 string).
+    CLUSTER_ID: "losYyeXd6YCxCL1Hw4x2zA"
+
+services:
+  kafka-dr-broker-1:
+    <<: *kafka-dr-common
+    container_name: kafka-dr-broker-1
+    hostname: kafka-dr-broker-1
+    environment:
+      <<: *kafka-dr-env
+      KAFKA_NODE_ID: 11
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-dr-broker-1:9092"
+    ports:
+      - "9392:9092"
+    volumes:
+      - kafka-dr-1-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  kafka-dr-broker-2:
+    <<: *kafka-dr-common
+    container_name: kafka-dr-broker-2
+    hostname: kafka-dr-broker-2
+    environment:
+      <<: *kafka-dr-env
+      KAFKA_NODE_ID: 12
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-dr-broker-2:9092"
+    ports:
+      - "9492:9092"
+    volumes:
+      - kafka-dr-2-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  kafka-dr-broker-3:
+    <<: *kafka-dr-common
+    container_name: kafka-dr-broker-3
+    hostname: kafka-dr-broker-3
+    environment:
+      <<: *kafka-dr-env
+      KAFKA_NODE_ID: 13
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-dr-broker-3:9092"
+    ports:
+      - "9592:9092"
+    volumes:
+      - kafka-dr-3-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # MirrorMaker 2 worker (driven by connect/mm2.properties)
+  # ---------------------------------------------------------------------------
+  # Standalone process via /opt/kafka/bin/connect-mirror-maker.sh (NOT a
+  # Connect REST cluster). Joins fx-net so it can reach both primary and
+  # DR brokers by hostname.
+  mm2-worker:
+    image: apache/kafka:3.7.0
+    container_name: mm2-worker
+    hostname: mm2-worker
+    networks: [fx-net]
+    restart: unless-stopped
+    depends_on:
+      kafka-dr-broker-1: { condition: service_healthy }
+      kafka-dr-broker-2: { condition: service_healthy }
+      kafka-dr-broker-3: { condition: service_healthy }
+    volumes:
+      - ./connect/mm2.properties:/etc/mm2/mm2.properties:ro
+    command: ["/opt/kafka/bin/connect-mirror-maker.sh", "/etc/mm2/mm2.properties"]

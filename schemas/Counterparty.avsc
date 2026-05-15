@@ -1,0 +1,14 @@
+{
+  "namespace": "com.bank.fx.events",
+  "type": "record",
+  "name": "Counterparty",
+  "fields": [
+    { "name": "id", "type": "long" },
+    { "name": "name", "type": "string" },
+    { "name": "country", "type": "string" },
+    { "name": "sanctioned", "type": "boolean", "default": false },
+    { "name": "riskScore", "type": "int", "default": 50 },
+    { "name": "updatedAt",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } }
+  ]
+}

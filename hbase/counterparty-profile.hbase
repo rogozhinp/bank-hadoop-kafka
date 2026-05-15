@@ -1,0 +1,69 @@
+# SLC-21: HBase counterparty profile table.
+#
+# Apply with:
+#   scripts/hbase-bootstrap.sh
+#
+# ---------------------------------------------------------------------------
+# Row-key encoding (must match the SLC-22 trade-service HBase client)
+# ---------------------------------------------------------------------------
+#   bytes[0]   = salt          = (counterpartyId mod 8) as a single byte 0x00..0x07
+#   bytes[1-8] = counterpartyId in big-endian (Bytes.toBytes(long))
+#
+# Why salt + sequential id:
+# - Naive 8-byte big-endian Long row keys cluster every key under the lowest
+#   region (long values share leading zero bytes), creating a hot region.
+# - A 1-byte salt derived from the id distributes evenly across N regions
+#   while staying deterministic -- the trade-service client recomputes the
+#   salt at lookup time, so point Get is still O(1) (no scan).
+# - 8 regions matches the lab's RegionServer count comfortably; raise to
+#   match a larger cluster.
+#
+# ---------------------------------------------------------------------------
+# Column family design
+# ---------------------------------------------------------------------------
+#   cf:profile  Hot lookup family for the trade-service path.
+#               IN_MEMORY=true            -> RegionServer keeps blocks in the
+#                                           in-memory blockcache pool, never
+#                                           evicted unless under pressure
+#               BLOOMFILTER=ROW           -> per-row bloom; a Get(rowKey) skips
+#                                           HFiles that can't possibly contain
+#                                           the row (cheap point lookups)
+#               VERSIONS=1                -> only the current state matters
+#               COMPRESSION=SNAPPY        -> fast decompress on the read path
+#
+#   cf:audit    Append-only audit trail of profile changes (reason, actor, ts).
+#               VERSIONS=10               -> keeps the last 10 changes per
+#                                           cell; older cells fall off
+#               BLOOMFILTER=ROWCOL        -> per-row+col bloom; point Get of a
+#                                           specific column skips HFiles that
+#                                           can't contain that column
+#               TTL=2592000               -> 30-day rolling retention
+#               COMPRESSION=GZ            -> better compression for cold path
+#
+# ---------------------------------------------------------------------------
+# Pre-split points
+# ---------------------------------------------------------------------------
+# Eight regions split on the salt byte: [0x01, 0x02, ..., 0x07]. Without
+# pre-splits HBase starts with one region and only splits on size pressure --
+# the first hour of writes would all go to a single RegionServer.
+
+create_namespace 'fx' unless list_namespace.include?('fx')
+
+# Re-runs are safe: drop the existing table first if present. EXTERNAL HDFS
+# data isn't used here, so dropping is just a metadata + region-files
+# operation.
+if list.include?('fx:counterparty_profile')
+  disable 'fx:counterparty_profile'
+  drop 'fx:counterparty_profile'
+end
+
+create 'fx:counterparty_profile',
+  {NAME => 'profile', VERSIONS => 1, IN_MEMORY => true,
+   BLOOMFILTER => 'ROW', COMPRESSION => 'SNAPPY', BLOCKCACHE => true},
+  {NAME => 'audit',   VERSIONS => 10,
+   BLOOMFILTER => 'ROWCOL', COMPRESSION => 'GZ', TTL => 2592000},
+  {SPLITS => ["\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07"]}
+
+# Smoke check -- verify region count and CF settings landed.
+describe 'fx:counterparty_profile'
+list_regions 'fx:counterparty_profile'

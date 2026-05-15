@@ -1,0 +1,59 @@
+spring:
+  application:
+    name: trade-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/fx_settle}
+    username: ${DB_USER:fx}
+    password: ${DB_PASSWORD:fx}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.default_schema: app
+  liquibase:
+    change-log: classpath:db/changelog/master.yaml
+    # Liquibase tracking tables (DATABASECHANGELOG / DATABASECHANGELOGLOCK) live in
+    # `public`. The first changeSet creates the `app` schema; each business-table
+    # changeSet sets schemaName: app explicitly.
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.LongSerializer
+      value-serializer: io.confluent.kafka.serializers.KafkaAvroSerializer
+      transaction-id-prefix: trade-tx-
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        retries: 2147483647
+        delivery.timeout.ms: 120000
+        schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8085}
+        auto.register.schemas: false
+        use.latest.version: true
+
+fx:
+  topics:
+    raw-trades: ${TOPIC_TRADES_RAW:trades.raw.v1}
+  hbase:
+    # SLC-21 table; SLC-22 hot-path lookup.
+    zookeeper-quorum: ${HBASE_ZK:localhost}
+    zookeeper-port: ${HBASE_ZK_PORT:2181}
+    table: ${HBASE_TABLE:fx:counterparty_profile}
+    # Async backfill pool size (cache misses fire fire-and-forget puts).
+    backfill-threads: 2
+
+server:
+  port: 8081
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus
+  metrics:
+    tags:
+      application: trade-service
+  prometheus:
+    metrics:
+      export:
+        enabled: true

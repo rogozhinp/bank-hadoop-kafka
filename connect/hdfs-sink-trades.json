@@ -1,0 +1,37 @@
+{
+  "name": "hdfs-sink-trades",
+  "config": {
+    "connector.class": "io.confluent.connect.hdfs3.Hdfs3SinkConnector",
+    "tasks.max": "3",
+
+    "topics": "trades.raw.v1,trades.enriched.v1,alerts.v1",
+
+    "hdfs.url": "hdfs://namenode:8020",
+    "topics.dir": "/fx/raw",
+    "logs.dir": "/fx/logs",
+
+    "format.class": "io.confluent.connect.hdfs3.parquet.ParquetFormat",
+    "flush.size": "1000",
+    "rotate.interval.ms": "60000",
+
+    "partitioner.class": "io.confluent.connect.storage.partitioner.TimeBasedPartitioner",
+    "partition.duration.ms": "3600000",
+    "path.format": "'dt'=yyyy-MM-dd/'hour'=HH",
+    "locale": "en-US",
+    "timezone": "UTC",
+    "timestamp.extractor": "Record",
+
+    "schema.compatibility": "BACKWARD",
+
+    "key.converter": "org.apache.kafka.connect.converters.LongConverter",
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://schema-registry:8085",
+
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "dlq.hdfs.v1",
+    "errors.deadletterqueue.topic.replication.factor": "3",
+    "errors.deadletterqueue.context.headers.enable": "true",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "true"
+  }
+}

@@ -1,0 +1,436 @@
+# План лабораторной: Bank International FX Settlement Pipeline (5 часов)
+
+## Стек
+- **Java 21** (Spring Boot 3.3+) — виртуальные потоки, structured concurrency
+- **Apache Kafka 3.7** в KRaft mode (3 брокера, без ZooKeeper для Kafka)
+- **Confluent Schema Registry** + Avro (бесплатная CE-сборка) — `apicurio` как fallback
+- **Kafka Streams** (org.apache.kafka:kafka-streams) — stateful обработка
+- **Kafka Connect distributed** (3.7) с коннекторами:
+    - `debezium/debezium-connector-postgres:2.7` (CDC source)
+    - `confluentinc/kafka-connect-hdfs3:1.1.x` (HDFS sink, Parquet)
+- **MirrorMaker 2** — репликация критичных топиков на «DR»-кластер (1 брокер для эконом)
+- **Apache Hadoop 3.3.6** — HDFS + YARN, single-node pseudo-distributed mode в docker
+- **Apache Hive 3.1.3** + Hive Metastore (PostgreSQL backend, та же brew БД)
+- **Apache HBase 2.5** — поверх HDFS, ZooKeeper для координации
+- **Apache Spark 3.5** on YARN — батч-джобы и spark-sql
+- **Apache ZooKeeper 3.9** — для HBase
+- **PostgreSQL 17 brew** (порт 5432, db `fx_settle`) — источник CDC
+- **Docker compose** — вся Hadoop/Kafka-инфраструктура (cluster mode)
+- **Jenkins multibranch** — pipeline `build → test → docker → compose deploy`
+- **kind** опционально, по таймингу (Hadoop-stack тяжёл для kind, оставляем
+  основной деплой в docker-compose; kind — только для микросервисов)
+
+## Концепция
+Поток FX-сделок: trade-service принимает REST, кладёт в Kafka, дальше
+streaming pipeline обогащает / скринит / детектит фрод. Сырые и обогащённые
+события льются Kafka Connect HDFS sink-ом в HDFS как Parquet, партиционированный
+по `dt=YYYY-MM-DD/hour=HH`. Hive external tables над HDFS — для аналитики через
+spark-sql / beeline. HBase хранит профили контрагентов и pre-computed агрегаты
+для O(ms) lookup из transaction-service. Spark batch job каждый «день»
+(в лабе — каждые 5 минут через cron) считает регуляторный отчёт по контрагентам
+и пишет в Hive managed-table `analytics.daily_counterparty_volumes`.
+
+Двойная учебная цель:
+- **Hadoop deep dive**: HDFS internals (NameNode, DataNode, replication, blocks),
+  YARN (RM/NM/AM, scheduling, containers), Hive (partitioning/bucketing/ORC vs
+  Parquet, predicate pushdown), HBase (row key design, regions, compactions),
+  Spark on YARN (executors, partitioning, shuffle).
+- **Kafka complex topology**: KRaft, multi-broker, Streams (joins, windows,
+  state stores, exactly-once v2), Connect (Debezium + HDFS sink), Schema
+  Registry (Avro evolution), MirrorMaker 2 (multi-cluster), idempotent +
+  transactional producers, compacted topics.
+
+## Архитектура
+
+```
+                                      [docker-compose stack]
+
+  REST POST /trades                  ┌─────────────┐
+   ─────► trade-service ─────────► broker-1/2/3 (KRaft) ◄── Schema Registry
+                                    │   Kafka     │
+                                    └──────┬──────┘
+                                           │
+              ┌────────────────────────────┼────────────────────────────┐
+              ▼                            ▼                            ▼
+      Kafka Streams              Kafka Connect (sink)          Kafka Streams
+   enrichment-service          ┌────────────────────┐        fraud-service
+   (FX join + counterparty     │  HDFS3 sink        │        (windowed agg
+    join via GlobalKTable)     │  Parquet, dt=,h=   │         → alerts.v1)
+              │                └─────────┬──────────┘
+              ▼                          ▼
+      trades.enriched.v1          ┌──────────────┐
+              │                   │    HDFS      │ ◄───── PostgreSQL CDC
+              ▼                   │  /fx/raw/    │        (Debezium source)
+    sanctions-service             │  /fx/enriched│
+    (read_committed +             └──┬───────┬───┘
+     transactional out)              │       │
+              │                      ▼       ▼
+              ▼                    Hive    Spark on YARN
+       trades.screened.v1       (external (batch report)
+                                  tables)        │
+                                                 ▼
+                                           HBase regions
+                                          (counterparty
+                                           profiles + agg)
+
+  MirrorMaker 2: trades.raw.v1, alerts.v1 ──► dr-cluster (1 broker)
+```
+
+Saga нет — это аналитика и стриминг. Но идемпотентность, exactly-once и
+дедупликация на месте: trade-service использует idempotent + transactional
+producer, потребители — `read_committed`, Streams — exactly_once_v2.
+
+## Тайминг
+
+### Час 1 — Инфраструктура: Kafka cluster (KRaft) + Schema Registry + Postgres + Hadoop pseudo-cluster
+- **Kafka 3 брокера в KRaft**:
+    - Без ZooKeeper для Kafka. Один docker-compose файл, controller.quorum.voters
+      из 3 узлов (или combined mode: каждый брокер и controller, и broker).
+    - Bootstrap servers: `broker-1:9092,broker-2:9093,broker-3:9094`.
+    - `min.insync.replicas=2`, `default.replication.factor=3`.
+- **Schema Registry**: Apicurio (бесплатно, OSS) или Confluent CE.
+    - Compatibility level: `BACKWARD` по умолчанию.
+- **Hadoop**:
+    - `hadoop:3.3.6` образ (например, `apache/hadoop:3.3.6`).
+    - NameNode + DataNode (single, replication=1 для лабы) + ResourceManager
+      + NodeManager в одном compose namespace.
+    - Hive Metastore на PostgreSQL (схема `hive_metastore` в БД `fx_settle`).
+    - HBase Master + RegionServer + ZooKeeper (отдельный для HBase).
+- **Postgres brew**: `brew services start postgresql@17`.
+    - БД `fx_settle`. Schemas: `app` (counterparty, trade, fx_rate),
+      `hive_metastore`.
+- **DR-cluster**: одиночный broker `dr-broker-1:9192`.
+- **Health checks**:
+    - `kafka-topics.sh --bootstrap-server broker-1:9092 --list`
+    - `hdfs dfsadmin -report` (3 ноды или 1 в pseudo)
+    - `yarn node -list`
+    - `hbase shell` → `status`
+    - `beeline -u jdbc:hive2://hive-server:10000`
+
+### Час 2 — Avro-схемы, trade-service (producer), CDC reference data, базовые топики
+- **Avro schemas** в `schemas/`:
+    - `Trade.avsc` — id, counterpartyId, currencyPair, amount, side, timestamp
+    - `FxRate.avsc` — pair, rate, validFrom, validTo
+    - `Counterparty.avsc` — id, name, country, sanctioned, riskScore
+    - `EnrichedTrade.avsc` — Trade + counterparty + rate + valuationUSD
+    - `FraudAlert.avsc` — tradeId, counterpartyId, reason, windowVolume
+- Регистрируем в Schema Registry, настраиваем `BACKWARD` compatibility.
+- **Topics** (создаём через `kafka-topics.sh`):
+    - `trades.raw.v1` — partitions=12, RF=3, retention=7d, partitioner key=counterpartyId
+    - `trades.enriched.v1` — partitions=12, RF=3, retention=7d
+    - `trades.screened.v1` — partitions=12, RF=3, retention=7d
+    - `fx.rates.v1` — **compacted**, partitions=3, RF=3 (`cleanup.policy=compact`,
+      `min.cleanable.dirty.ratio=0.1`)
+    - `counterparties.v1` — **compacted**, partitions=6, RF=3 (CDC sink из Postgres)
+    - `alerts.v1` — partitions=6, RF=3
+- **trade-service** (Spring Boot 3.3, Java 21):
+    - Spring Kafka producer:
+      ```yaml
+      spring.kafka.producer:
+        acks: all
+        enable.idempotence: true
+        transactional.id.prefix: trade-tx-
+      ```
+    - REST `POST /api/v1/trades` → транзакция (`@Transactional("kafkaTx")`)
+      → запись в Postgres + Avro в `trades.raw.v1`.
+    - `KafkaAvroSerializer` (Confluent) или `apicurio` сериализатор.
+- **Debezium CDC**:
+    - Connector class: `io.debezium.connector.postgresql.PostgresConnector`.
+    - `slot.name=fx_slot`, `publication.name=dbz_pub`, `plugin.name=pgoutput`.
+    - Маппинг: таблица `app.counterparty` → топик `counterparties.v1`
+      через SMT `RegexRouter` + `ExtractNewRecordState`.
+    - В Postgres: `wal_level=logical`, `max_replication_slots=4`,
+      `max_wal_senders=4`.
+    - Создать публикацию: `CREATE PUBLICATION dbz_pub FOR TABLE app.counterparty;`
+- Сидим 100 счётов и 1000 fx-курсов; топик `fx.rates.v1` грузим вручную через
+  producer-CLI с key=`EUR/USD`, `USD/RUB` и т.п.
+
+### Час 3 — Kafka Streams: enrichment, screening, fraud detection (главный «complex topology» блок)
+- **enrichment-service** (Kafka Streams, exactly_once_v2):
+    - Читает `trades.raw.v1` (KStream<TradeKey, Trade>).
+    - **GlobalKTable** из `counterparties.v1` (полный broadcast — каждый
+      инстанс хранит все счета, foreign-key join не нужен).
+    - **KTable** из `fx.rates.v1` (нормальный, partitioned by `pair`):
+      перед join'ом делаем `selectKey(pair)` + `repartition` → join по ключу
+      `pair`.
+    - Window'ом `tumbling(1m)` грейсу `Duration.ofSeconds(30)` — нет, для join'а
+      используем KTable (snapshot), windowing — для fraud.
+    - Записываем в `trades.enriched.v1`.
+    - State stores: RocksDB (по умолчанию), `processing.guarantee=exactly_once_v2`,
+      `commit.interval.ms=100` для низкой задержки.
+    - Application id = `enrichment-svc-v1` (важно — меняется = state перестроится).
+- **sanctions-service** (Spring Kafka @KafkaListener + transactional out):
+    - Consumer `isolation.level=read_committed`, `enable.auto.commit=false`.
+    - Читает `trades.enriched.v1`, проверяет `counterparty.sanctioned`,
+      пишет в `trades.screened.v1` или drop'ает с записью в `audit.v1`.
+    - Производитель транзакционный → exactly-once consume-process-produce.
+- **fraud-service** (Kafka Streams):
+    - Читает `trades.enriched.v1`.
+    - **Sliding window** `Duration.ofMinutes(5)` с advance 1m,
+      groupByKey(counterpartyId) → aggregate(sum(valuationUSD)).
+    - Если `sumUSD > 10_000_000` за 5 минут → emit `FraudAlert` в `alerts.v1`.
+    - Suppress'им промежуточные обновления:
+      `.suppress(Suppressed.untilWindowCloses(unbounded()))` — emit только
+      по закрытию окна.
+- **Сравнить и зафиксировать**:
+    - KStream vs KTable vs GlobalKTable: когда что.
+    - Tumbling vs Hopping vs Sliding vs Session window.
+    - `exactly_once` (deprecated в 2.5+) vs `exactly_once_v2`.
+    - `replication.factor` для internal Streams topics, `num.standby.replicas`.
+
+### Час 4 — Kafka Connect HDFS sink + Hadoop deep dive (HDFS, YARN, Hive, HBase, Spark)
+- **Kafka Connect distributed**:
+    - Поднимаем 1 worker (можно 2 для отказоустойчивости).
+    - Configure HDFS3 sink connector:
+      ```json
+      {
+        "connector.class":"io.confluent.connect.hdfs3.Hdfs3SinkConnector",
+        "tasks.max":"3",
+        "topics":"trades.raw.v1,trades.enriched.v1,alerts.v1",
+        "hdfs.url":"hdfs://namenode:8020",
+        "format.class":"io.confluent.connect.hdfs3.parquet.ParquetFormat",
+        "partitioner.class":"io.confluent.connect.storage.partitioner.TimeBasedPartitioner",
+        "path.format":"'dt'=YYYY-MM-dd/'hour'=HH",
+        "partition.duration.ms":"3600000",
+        "flush.size":"1000",
+        "rotate.interval.ms":"60000",
+        "locale":"en-US",
+        "timezone":"UTC",
+        "key.converter":"io.confluent.connect.avro.AvroConverter",
+        "value.converter":"io.confluent.connect.avro.AvroConverter"
+      }
+      ```
+    - DLQ: `errors.tolerance=all`, `errors.deadletterqueue.topic.name=dlq.hdfs.v1`.
+- **Hadoop deep dive**:
+    - **HDFS**:
+      - `hdfs dfs -ls /fx/raw/trades.raw.v1/dt=...`
+      - `hdfs fsck /fx/raw -files -blocks -locations`
+      - Поменять replication factor: `hdfs dfs -setrep -w 1 /fx/raw` (в pseudo).
+      - Block size: `dfs.blocksize=134217728` (128 MB) — обсудить почему 128.
+      - NameNode HA: концепт + JournalNodes — обсудить, не поднимать.
+    - **YARN**:
+      - `yarn node -list -all`, `yarn application -list`
+      - Configure capacity scheduler: `capacity-scheduler.xml` с очередями
+        `default`, `etl`, `analytics`.
+      - Spark submit с `--queue etl --executor-memory 2G --num-executors 4`.
+    - **Hive**:
+      - Hive Metastore поднят (PostgreSQL backend).
+      - **External table** над HDFS:
+        ```sql
+        CREATE EXTERNAL TABLE raw_trades (
+          id STRING, counterpartyId BIGINT, pair STRING,
+          amount DECIMAL(18,4), side STRING, ts TIMESTAMP
+        )
+        PARTITIONED BY (dt STRING, hour STRING)
+        STORED AS PARQUET
+        LOCATION 'hdfs://namenode:8020/fx/raw/trades.raw.v1/';
+        MSCK REPAIR TABLE raw_trades;
+        ```
+      - **Bucketing** + **partitioning** для managed-table:
+        ```sql
+        CREATE TABLE analytics.daily_counterparty_volumes (
+          counterpartyId BIGINT, totalUsd DECIMAL(20,4), tradeCount INT
+        ) PARTITIONED BY (dt STRING)
+          CLUSTERED BY (counterpartyId) INTO 16 BUCKETS
+          STORED AS ORC
+          TBLPROPERTIES ('transactional'='true');
+        ```
+      - **Predicate pushdown**: ORC vs Parquet, vectorization
+        (`hive.vectorized.execution.enabled=true`).
+      - EXPLAIN на запросе с filter по `dt` → видим partition pruning.
+    - **HBase**:
+      - Row key design: `${counterpartyId}#${reverse(timestamp)}` — горячие
+        партиции избегаем reversed-timestamp + salt при необходимости.
+      - Column families: `cf:profile` (read-mostly, BLOOMFILTER=ROW),
+        `cf:agg` (write-mostly, IN_MEMORY=true).
+      - Region splits: pre-splitting по диапазонам counterpartyId.
+      - `compaction.major` vs `minor`, `hbase.hregion.max.filesize=10G`.
+      - Lookup из trade-service: `hbase-client` или `phoenix`.
+    - **Spark on YARN**:
+      - `spark-submit --master yarn --deploy-mode cluster --class
+        com.bank.fx.spark.DailyVolumesJob`.
+      - Code: читает Hive external `raw_trades`, group by counterpartyId,
+        sum(valuationUSD), пишет в managed `daily_counterparty_volumes`.
+      - **Broadcast join** малого counterparty-датасета (`broadcast(df)`).
+      - Partitions: `spark.sql.shuffle.partitions=64` (вместо 200 default).
+      - **Skew handling**: `spark.sql.adaptive.enabled=true`, AQE.
+      - Persistence levels: `MEMORY_AND_DISK_SER` обсудить.
+
+### Час 5 — MirrorMaker 2, фронтовая интеграция, Jenkins, тесты
+- **MirrorMaker 2** (на отдельном compose-узле):
+    - `connect-mirror-maker.properties`:
+      ```
+      clusters = primary, dr
+      primary.bootstrap.servers = broker-1:9092,broker-2:9093,broker-3:9094
+      dr.bootstrap.servers = dr-broker-1:9192
+      primary->dr.enabled = true
+      primary->dr.topics = trades.raw.v1, alerts.v1, counterparties.v1
+      replication.factor = 1
+      checkpoints.topic.replication.factor = 1
+      heartbeats.topic.replication.factor = 1
+      offset-syncs.topic.replication.factor = 1
+      sync.topic.acls.enabled = false
+      ```
+    - Проверить: на DR появляется `primary.trades.raw.v1` (replication policy
+      по умолчанию — DefaultReplicationPolicy с префиксом).
+    - Включить **IdentityReplicationPolicy** для совпадающих имён топиков.
+- **trade-service ↔ HBase lookup**:
+    - При POST /trades: lookup профиль контрагента из HBase, обогащаем риск-скором,
+      пишем в Postgres + Kafka.
+- **Jenkins pipeline** (`Jenkinsfile`):
+    - Stages: checkout → gradle test → bootJar → docker build → compose up
+      на агенте → smoke test (curl trade, проверить топик, проверить HDFS).
+    - Webhook от Gitea на push.
+- **Integration tests** (Testcontainers):
+    - `KafkaContainer` (KRaft), `PostgreSQLContainer`, mock Schema Registry
+      (через `MockSchemaRegistryClient`) — без HDFS в IT (тяжёл).
+    - Проверка: send trade → enrichment-service внутри JVM → result в
+      `trades.enriched.v1`.
+    - Topology test driver для Streams: unit-test enrichment topology.
+- **Unit tests**:
+    - `TopologyTestDriver` для каждого Streams-топологии.
+    - `EmbeddedKafka` для Spring slice tests.
+
+## Что изучить и зафиксировать в README
+
+### Hadoop ecosystem
+- **HDFS**:
+    - NameNode (metadata, edits log, fsimage, checkpoint), DataNode
+      (block reports, heartbeats), Secondary NameNode vs Standby NameNode (HA).
+    - Block size 128 MB / 256 MB — почему: trade-off между параллелизмом
+      MR-задач и метаданными в NameNode.
+    - Replication factor 3, rack awareness, balancer.
+    - HDFS HA через QJM (Quorum Journal Manager) — концепт.
+    - HDFS Federation — несколько NameNodes для масштаба namespace.
+    - Erasure coding (3.x) — экономия 50% места vs replication 3x.
+- **YARN**:
+    - ResourceManager / NodeManager / ApplicationMaster.
+    - Capacity scheduler (queues, capacity %, max-capacity, ACLs) vs
+      Fair scheduler.
+    - Container sizing: `mapreduce.map.memory.mb`, `yarn.scheduler.minimum/maximum-allocation-mb`.
+    - YARN logs aggregation в HDFS.
+- **MapReduce**:
+    - Phases: Map → Sort/Spill → Combine → Shuffle → Reduce.
+    - Custom `Partitioner` (равномерное распределение по counterpartyId).
+    - `Combiner` (локальная агрегация, mini-reducer).
+    - Counters, distributed cache.
+- **Hive**:
+    - Managed (delete drops data) vs External (drop only metadata).
+    - Partitioning vs Bucketing — partition по дате, bucket по counterparty.
+    - ORC vs Parquet:
+      - ORC: лучше для Hive (predicate pushdown, ACID, statistics).
+      - Parquet: лучше для Spark / cross-tool совместимости.
+    - Predicate pushdown: `hive.optimize.ppd=true`, predicates в WHERE
+      по partition column → partition pruning, по data column → filter в
+      reader (ORC index).
+    - Vectorization (1024-row batches).
+    - Tez vs MR engine (Tez на DAG, нет промежуточной записи в HDFS).
+    - ACID tables (transactional=true, требует ORC + bucketing).
+- **HBase**:
+    - LSM tree: MemStore → flush → HFile → compaction (minor/major).
+    - Row key design: lexicographic order, hot regions, salting,
+      reverse timestamps.
+    - Column families: разные настройки (TTL, compression, BLOOMFILTER).
+    - Region splits: автоматически по `hbase.hregion.max.filesize`,
+      ручной pre-split.
+    - Bloom filters: ROW vs ROWCOL — false-positive lookup avoidance.
+    - Read/write paths, WAL (HLog) → MemStore → HFile.
+- **Spark on YARN**:
+    - Driver vs Executor; cluster mode vs client mode.
+    - Stages, tasks, partitions, shuffle.
+    - Wide vs narrow transformations.
+    - Broadcast join (`broadcast(df)`) vs sort-merge.
+    - Persistence levels: MEMORY_ONLY / MEMORY_AND_DISK_SER / DISK_ONLY.
+    - Catalyst optimizer, AQE (Adaptive Query Execution) в 3.x.
+    - DataFrame vs Dataset vs RDD.
+
+### Kafka complex topology
+- **KRaft mode** (Kafka 3.3+):
+    - Controller quorum (3 nodes), `__cluster_metadata` topic.
+    - Combined vs separated mode (controller+broker vs dedicated controllers).
+    - Миграция с ZooKeeper — концепт.
+- **Producer**:
+    - `acks=all`, `enable.idempotence=true` (включает acks=all, max.in.flight=5,
+      retries=Integer.MAX, sequence numbers).
+    - `transactional.id` → транзакции, `initTransactions()`,
+      `beginTransaction()` / `commitTransaction()` / `abortTransaction()`.
+    - Sender thread, batching (`linger.ms`, `batch.size`).
+    - Partitioner: default (sticky после 2.4) vs `RoundRobinPartitioner`
+      vs custom.
+- **Consumer**:
+    - `group.id`, rebalance protocols: range, round-robin, sticky, cooperative-sticky.
+    - `isolation.level=read_committed` для exactly-once cross-service.
+    - `max.poll.records`, `max.poll.interval.ms`, `session.timeout.ms`.
+    - Manual commit (`commitSync` / `commitAsync` / per-partition).
+- **Schema Registry**:
+    - Compatibility: BACKWARD (consumers новые), FORWARD (producers новые),
+      FULL, NONE.
+    - Avro evolution: добавлять поля с default — OK; удалять обязательные — нет.
+    - SubjectNameStrategy: Topic, Record, TopicRecord.
+- **Topics**:
+    - `cleanup.policy=delete` vs `compact` vs `compact,delete`.
+    - Compacted: `min.cleanable.dirty.ratio`, `segment.ms`, tombstones (key + null value).
+    - Tiered storage (3.6+) — концепт, не поднимаем.
+    - `min.insync.replicas` + `acks=all` = no data loss при выходе одного брокера.
+- **Kafka Streams**:
+    - KStream (поток событий) vs KTable (snapshot, log compaction вид) vs
+      GlobalKTable (broadcast по всем инстансам, foreign-key join не нужен).
+    - Joins: stream-stream (window), stream-table, table-table, foreign-key (2.4+).
+    - Windows: tumbling, hopping, sliding (2.7+), session.
+    - State stores: RocksDB (default), in-memory; restoration через changelog topic.
+    - `processing.guarantee`: at_least_once / exactly_once_v2.
+    - `commit.interval.ms`, `cache.max.bytes.buffering`.
+    - `num.standby.replicas` для быстрого failover state stores.
+    - Suppression (`.suppress(Suppressed.untilWindowCloses(...))`) —
+      emit только финальных результатов окна.
+- **Kafka Connect**:
+    - Standalone vs Distributed (REST API + offsets/configs/status в внутренних
+      топиках).
+    - Source connector (Debezium PostgresConnector — pgoutput plugin).
+    - Sink connector (HDFS3 sink).
+    - SMT (Single Message Transforms): `ExtractNewRecordState`,
+      `RegexRouter`, `MaskField`, `Cast`, `InsertField`.
+    - DLQ: `errors.tolerance=all` + `errors.deadletterqueue.topic.name`.
+    - Tasks scaling: `tasks.max` ≤ partitions.
+- **MirrorMaker 2**:
+    - Source / Checkpoint / Heartbeat connectors.
+    - DefaultReplicationPolicy (префикс `<source>.`) vs IdentityReplicationPolicy.
+    - Offset translation через `__consumer_offsets` checkpoint topic.
+    - Active-active vs active-passive.
+
+## Стек-фокус для глубины (приоритет)
+1. **Kafka Streams** топологии: enrichment с GlobalKTable + windowed fraud aggregation.
+2. **Kafka Connect** Debezium source + HDFS sink (Parquet partitioned).
+3. **HDFS + YARN + Hive** — partitioning/bucketing/ORC vs Parquet, EXPLAIN.
+4. **Spark on YARN** — broadcast join, AQE, Hive integration.
+5. **HBase** row key design + lookup из микросервиса.
+6. **MirrorMaker 2** — multi-cluster репликация, offset translation.
+7. **Schema Registry** + Avro evolution (BACKWARD compatibility).
+8. **Idempotent + transactional producers**, `read_committed`, exactly-once v2.
+
+## Чеклист готовности
+- [ ] `docker compose ps` — все 15+ контейнеров healthy
+- [ ] Kafka cluster: `kafka-topics.sh --describe` показывает RF=3, ISR=3
+- [ ] KRaft controller quorum: `kafka-metadata-shell.sh` или `kafka-broker-api-versions.sh`
+- [ ] Schema Registry: 5+ subjects, compatibility=BACKWARD
+- [ ] Debezium connector RUNNING, `counterparties.v1` получает изменения
+- [ ] HDFS sink connector RUNNING, в HDFS лежат Parquet-файлы под `dt=...`
+- [ ] `hdfs dfs -du -h /fx/raw` показывает данные
+- [ ] `hive> SELECT count(*) FROM raw_trades;` работает (после `MSCK REPAIR`)
+- [ ] HBase: `scan 'counterparty'` показывает данные
+- [ ] Spark job: `spark-submit ...DailyVolumesJob` завершается успешно,
+      `daily_counterparty_volumes` заполнена
+- [ ] enrichment-service: `kafka-streams-application-reset.sh` работает,
+      state stores восстанавливаются из changelog
+- [ ] fraud-service: при объёме > $10M за 5 минут → `alerts.v1` получает алёрт
+- [ ] sanctions-service: транзакционный, `read_committed`, скрин убирает
+      sanctioned counterparty
+- [ ] MirrorMaker 2: на DR-cluster появляется `primary.trades.raw.v1`
+- [ ] Idempotent producer: дубль POST трейда → один event в `trades.raw.v1`
+- [ ] Avro evolution: добавили поле в `Trade.avsc` (с default) — старые
+      consumer'ы продолжают работать
+- [ ] Hive partition pruning: EXPLAIN показывает `partitions: dt=2026-05-08`
+- [ ] HBase row key: pre-split по диапазонам, `hbase hbck` чисто
+- [ ] Jenkins build от push → compose deploy за < 5 мин
+- [ ] Topology test driver: unit-test enrichment + fraud topologies зелёный
+- [ ] Integration test (Testcontainers) — happy path и DLQ зелёные

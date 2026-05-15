@@ -1,0 +1,3 @@
+# jmx_exporter javaagent jar is downloaded by scripts/observability-bootstrap.sh
+# at ~750 KB; not appropriate to commit. Re-fetch with the script after clone.
+*.jar

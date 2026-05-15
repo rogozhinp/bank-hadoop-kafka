@@ -1,0 +1,51 @@
+{
+  "name": "debezium-counterparty",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+
+    "database.hostname": "host.docker.internal",
+    "database.port": "5432",
+    "database.user": "fx",
+    "database.password": "fx",
+    "database.dbname": "fx_settle",
+    "topic.prefix": "dbz_pg",
+
+    "schema.include.list": "app",
+    "table.include.list": "app.counterparty",
+
+    "plugin.name": "pgoutput",
+    "publication.name": "dbz_pub",
+    "publication.autocreate.mode": "filtered",
+    "slot.name": "dbz_counterparty_slot",
+    "slot.drop.on.stop": "false",
+
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "true",
+    "decimal.handling.mode": "double",
+    "time.precision.mode": "connect",
+    "heartbeat.interval.ms": "30000",
+
+    "key.converter": "io.confluent.connect.avro.AvroConverter",
+    "key.converter.schema.registry.url": "http://schema-registry:8085",
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://schema-registry:8085",
+
+    "transforms": "unwrap,rename,route",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.drop.tombstones": "false",
+    "transforms.unwrap.delete.tombstone.handling.mode": "tombstone",
+    "transforms.rename.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
+    "transforms.rename.renames": "risk_score:riskScore,updated_at:updatedAt",
+    "transforms.route.type": "org.apache.kafka.connect.transforms.RegexRouter",
+    "transforms.route.regex": "dbz_pg\\.app\\.counterparty",
+    "transforms.route.replacement": "counterparties.v1",
+
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "dlq.cdc.counterparty.v1",
+    "errors.deadletterqueue.topic.replication.factor": "3",
+    "errors.deadletterqueue.context.headers.enable": "true",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "true"
+  }
+}

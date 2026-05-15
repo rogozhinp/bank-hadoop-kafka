@@ -1,0 +1,90 @@
+# FX Settlement Pipeline Prometheus.
+# Dedicated to this project so we don't pollute the global host Prometheus
+# (port 9090). This Prom listens on :9092 and joins fx-net so it can resolve
+# every container by hostname.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    cluster: fx-primary
+
+scrape_configs:
+  # ---------------------------------------------------------------------
+  # Spring Boot services -- /actuator/prometheus on the host port (the
+  # services run on the host, not in compose). host.docker.internal is
+  # the special hostname that resolves to the host gateway from inside
+  # the container.
+  # ---------------------------------------------------------------------
+  - job_name: spring-services
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+        labels: { application: trade-service }
+      - targets: ["host.docker.internal:8082"]
+        labels: { application: enrichment-service }
+      - targets: ["host.docker.internal:8083"]
+        labels: { application: sanctions-service }
+      - targets: ["host.docker.internal:8084"]
+        labels: { application: fraud-service }
+      # Override ports when the canonical 8082/8084 are occupied on the dev
+      # host by other-project Spring Boot JARs (credit-check / accounting).
+      # Override via SERVER_PORT=8090 / 8091 on bootRun.
+      - targets: ["host.docker.internal:8090"]
+        labels: { application: enrichment-service }
+      - targets: ["host.docker.internal:8091"]
+        labels: { application: fraud-service }
+
+  # ---------------------------------------------------------------------
+  # Kafka brokers (jmx_exporter javaagent)
+  # ---------------------------------------------------------------------
+  - job_name: kafka-brokers
+    static_configs:
+      - targets:
+          - kafka-broker-1:7071
+          - kafka-broker-2:7072
+          - kafka-broker-3:7073
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "kafka-broker-(\\d+):.*"
+        replacement: "broker-$1"
+        target_label: instance
+
+  # ---------------------------------------------------------------------
+  # Schema Registry
+  # ---------------------------------------------------------------------
+  - job_name: schema-registry
+    static_configs:
+      - targets: ["schema-registry:7074"]
+
+  # ---------------------------------------------------------------------
+  # Kafka Connect workers
+  # ---------------------------------------------------------------------
+  - job_name: kafka-connect
+    static_configs:
+      - targets:
+          - kafka-connect-1:7075
+          - kafka-connect-2:7076
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "kafka-connect-(\\d+):.*"
+        replacement: "connect-$1"
+        target_label: instance
+
+  # ---------------------------------------------------------------------
+  # HDFS NameNode + DataNodes
+  # ---------------------------------------------------------------------
+  - job_name: hdfs-namenode
+    static_configs:
+      - targets: ["namenode:7077"]
+
+  - job_name: hdfs-datanodes
+    static_configs:
+      - targets:
+          - datanode-1:7078
+          - datanode-2:7079
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "datanode-(\\d+):.*"
+        replacement: "datanode-$1"
+        target_label: instance

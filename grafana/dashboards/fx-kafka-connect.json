@@ -1,0 +1,57 @@
+{
+  "uid": "fx-kafka-connect",
+  "title": "FX — Kafka Connect",
+  "tags": ["fx", "kafka", "connect"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Connectors / tasks (worker view)",
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [
+        {"expr": "sum(kafka_connect_worker_connector_count)", "legendFormat": "connectors"},
+        {"expr": "sum(kafka_connect_worker_task_count)",      "legendFormat": "tasks"}
+      ]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Source poll rate (records/s)",
+      "gridPos": {"x": 8, "y": 0, "w": 16, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (connector) (kafka_connect_source_source_record_poll_rate)",
+        "legendFormat": "{{connector}}"
+      }]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Sink put rate (records/s)",
+      "gridPos": {"x": 0, "y": 6, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (connector) (kafka_connect_sink_sink_record_send_rate)",
+        "legendFormat": "{{connector}}"
+      }]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Total record errors (per task)",
+      "gridPos": {"x": 12, "y": 6, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (connector, task) (rate(kafka_connect_task_errors_total_record_errors[1m]))",
+        "legendFormat": "{{connector}} task={{task}}"
+      }]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "DLQ produce requests / sec",
+      "gridPos": {"x": 0, "y": 14, "w": 24, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "prometheus-fx"},
+      "targets": [{
+        "expr": "sum by (connector) (rate(kafka_connect_task_errors_deadletterqueue_produce_requests[1m]))",
+        "legendFormat": "{{connector}}"
+      }],
+      "description": "Records routed to the DLQ topic. Spikes -> bad-payload investigation."
+    }
+  ]
+}

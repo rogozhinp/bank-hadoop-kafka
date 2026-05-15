@@ -1,0 +1,34 @@
+databaseChangeLog:
+  - changeSet:
+      id: 004-create-fx-rate
+      author: pavel
+      changes:
+        - createTable:
+            tableName: fx_rate
+            schemaName: app
+            columns:
+              - column:
+                  name: pair
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: rate
+                  type: NUMERIC(18, 8)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: valid_from
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: valid_to
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+        - addPrimaryKey:
+            tableName: fx_rate
+            schemaName: app
+            columnNames: pair, valid_from
+            constraintName: pk_fx_rate

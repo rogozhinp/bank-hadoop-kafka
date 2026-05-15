@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: enrichment-service
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    streams:
+      application-id: enrichment-service
+      properties:
+        # Exactly-once-v2 across the consume-process-produce loop. Requires
+        # all three brokers; transaction.state.log.min.isr=2 in compose.
+        processing.guarantee: exactly_once_v2
+        # Repartition + changelog topics get RF=3 to match the cluster.
+        replication.factor: 3
+        num.standby.replicas: 1
+        # Avro Specific records over the wire (we own the producers for
+        # trades.raw.v1 and fx.rates.v1; for counterparties.v1 the topology
+        # uses a per-stream GenericAvroSerde to tolerate Debezium's derived
+        # schema name).
+        schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8085}
+        specific.avro.reader: true
+        # Suppress noisy state-store rocksdb logs.
+        default.deserialization.exception.handler: org.apache.kafka.streams.errors.LogAndContinueExceptionHandler
+        # Pin commit interval lower than default 30s so EOS-v2 commits show up
+        # quickly during smoke tests.
+        commit.interval.ms: 1000
+
+fx:
+  topics:
+    raw-trades: ${TOPIC_TRADES_RAW:trades.raw.v1}
+    counterparties: ${TOPIC_COUNTERPARTIES:counterparties.v1}
+    fx-rates: ${TOPIC_FX_RATES:fx.rates.v1}
+    enriched-trades: ${TOPIC_TRADES_ENRICHED:trades.enriched.v1}
+
+server:
+  port: 8082
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus
+  metrics:
+    tags:
+      application: enrichment-service
+  prometheus:
+    metrics:
+      export:
+        enabled: true

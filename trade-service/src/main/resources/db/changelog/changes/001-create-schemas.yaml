@@ -1,0 +1,22 @@
+databaseChangeLog:
+  - changeSet:
+      id: 001-create-app-schema
+      author: pavel
+      changes:
+        - sql:
+            sql: CREATE SCHEMA IF NOT EXISTS app
+      rollback:
+        - sql:
+            sql: DROP SCHEMA IF EXISTS app CASCADE
+
+  # Hive Metastore stores its catalog in the same Postgres DB; isolating it in
+  # its own schema keeps app/Hive concerns separated.
+  - changeSet:
+      id: 001-create-hive-metastore-schema
+      author: pavel
+      changes:
+        - sql:
+            sql: CREATE SCHEMA IF NOT EXISTS hive_metastore
+      rollback:
+        - sql:
+            sql: DROP SCHEMA IF EXISTS hive_metastore CASCADE

@@ -1,0 +1,21 @@
+# jmx_exporter rules for Confluent Schema Registry.
+# Output prefix: schema_registry_*
+
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+
+rules:
+  # Per-endpoint request metrics (master/leader-elect, subjects, schemas)
+  - pattern: 'kafka.schema.registry<type=jersey-metrics><>(request-rate|request-error-rate|request-byte-rate|response-rate|response-byte-rate|request-latency-avg|request-latency-99p)'
+    name: schema_registry_$1
+    type: GAUGE
+
+  # Master / slave election: master-slave-role-name (1 = master)
+  - pattern: kafka.schema.registry<type=master-slave-role>master-slave-role
+    name: schema_registry_master_slave_role
+    type: GAUGE
+
+  # JVM
+  - pattern: java.lang<type=Memory><HeapMemoryUsage>(\w+)
+    name: jvm_memory_heap_$1_bytes
+    type: GAUGE

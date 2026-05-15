@@ -1,0 +1,16 @@
+{
+  "namespace": "com.bank.fx.events",
+  "type": "record",
+  "name": "FraudAlert",
+  "fields": [
+    { "name": "tradeId", "type": "string" },
+    { "name": "counterpartyId", "type": "long" },
+    { "name": "windowStart",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    { "name": "windowEnd",
+      "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    { "name": "windowVolumeUsd",
+      "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 4 } },
+    { "name": "reason", "type": "string", "default": "VOLUME_OVER_THRESHOLD" }
+  ]
+}

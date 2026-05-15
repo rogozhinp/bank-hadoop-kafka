@@ -1,0 +1,1452 @@
+Bank International FX Settlement Pipeline — Step-by-Step File Guide
+
+Goal: build every file by hand, understand every line. Learn Kafka complex
+topology (KRaft cluster, Streams, Connect, Schema Registry, MirrorMaker 2,
+exactly-once) and the Hadoop ecosystem (HDFS, YARN, MapReduce, Hive, HBase,
+Spark on YARN) — in the context of an FX settlement and analytics platform.
+
+Domain: international FX trade ingestion, real-time enrichment / sanctions
+screening / fraud detection, long-term archive in HDFS, Hive + Spark batch
+analytics, HBase fast lookups, MirrorMaker 2 DR replication.
+
+Time budget: ~5 hours.
+Order: Infra (Kafka + Hadoop compose) → Postgres + Avro + Topics →
+trade-service producer → Debezium CDC → Kafka Streams (enrichment + fraud) →
+sanctions-service → HDFS sink → Hive + Spark + HBase → MirrorMaker 2 →
+Tests + CI.
+
+
+=== PROJECT OVERVIEW ===
+
+Services (Java 21 / Spring Boot 3.3, packaged as multistage docker images):
+  1. trade-service        (port 8081)  — REST in, idempotent + transactional Avro producer; HBase lookup
+  2. enrichment-service   (port 8082)  — Kafka Streams: GlobalKTable + KTable joins
+  3. sanctions-service    (port 8083)  — read_committed consumer + transactional producer
+  4. fraud-service        (port 8084)  — Kafka Streams: sliding window + suppress
+  5. spark-jobs           (no port)    — `spark-submit` entrypoint; runs DailyVolumesJob
+
+Infrastructure (docker-compose):
+  - kafka-broker-1/2/3 (KRaft combined mode, 9092/9093/9094)
+  - schema-registry (8085)
+  - postgres-cdc-side (or use brew Postgres on host via host.docker.internal)
+  - kafka-connect-1/2 (8083 connect REST, two workers for distributed mode)
+  - dr-broker-1 (9192) + mm2-worker
+  - namenode (9870 web, 8020 RPC)
+  - datanode-1/2 (9864 web)
+  - resourcemanager (8088 web)
+  - nodemanager-1/2
+  - hive-metastore (9083) — backed by PostgreSQL `hive_metastore` schema
+  - hive-server2 (10000)
+  - hbase-master, hbase-regionserver, hbase-zookeeper
+  - jenkins (8088 → mapped to 8087 to avoid clash with YARN RM)
+
+Key learning targets:
+  - Kafka KRaft: combined controller+broker, controller quorum, __cluster_metadata
+  - Schema Registry: BACKWARD compatibility, Avro reader/writer schemas
+  - Idempotent + transactional producer; exactly-once across consume-process-produce
+  - Kafka Streams: KStream/KTable/GlobalKTable; join semantics; windowing; suppression;
+    state stores (RocksDB) + changelog topics; processing.guarantee=exactly_once_v2
+  - Kafka Connect distributed: Debezium PostgresConnector source; HDFS3 sink; SMTs; DLQ
+  - MirrorMaker 2: source/checkpoint/heartbeat connectors; replication policy;
+    offset translation
+  - HDFS: NameNode/DataNode, blocks, replication, fsck, balancer, HA concept
+  - YARN: RM/NM/AM, capacity scheduler, container sizing
+  - Hive: external vs managed, partitioning, bucketing, ORC vs Parquet,
+    predicate pushdown, vectorization, ACID tables
+  - HBase: row key design, column families, regions, pre-splits, BLOOMFILTER,
+    compactions, MemStore + HFiles
+  - Spark on YARN: driver/executors, partitions, broadcast join, AQE,
+    Hive integration
+
+Libraries:
+  - org.springframework.boot:spring-boot-starter-web (3.3.x)
+  - org.springframework.kafka:spring-kafka (3.2.x)
+  - org.apache.kafka:kafka-streams (3.7.x)
+  - io.confluent:kafka-avro-serializer (7.6.x) OR io.apicurio:apicurio-registry-serdes-avro-serde
+  - org.apache.avro:avro (1.11.x) + avro-maven/gradle plugin for code-gen
+  - org.postgresql:postgresql
+  - org.liquibase:liquibase-core
+  - org.apache.hbase:hbase-client (2.5.x)
+  - org.apache.hadoop:hadoop-client (3.3.6) — for hdfs:// path access if needed
+  - org.apache.spark:spark-sql_2.13:3.5.x (in spark-jobs subproject only)
+  - org.apache.spark:spark-hive_2.13:3.5.x
+  - org.testcontainers:kafka, postgresql (test scope)
+  - org.springframework.kafka:spring-kafka-test (TopologyTestDriver helpers)
+
+
+Directory layout (final):
+
+  bank-hadoop-kafka/
+    settings.gradle.kts
+    build.gradle.kts
+    gradle.properties
+    Jenkinsfile
+    docker-compose.yml
+    docker-compose.hadoop.yml          # Hadoop stack split out for clarity
+    docker-compose.dr.yml              # DR cluster + MM2
+    schemas/
+      Trade.avsc
+      FxRate.avsc
+      Counterparty.avsc
+      EnrichedTrade.avsc
+      FraudAlert.avsc
+    sql/
+      00-schema.sql                    # Postgres schemas: app, hive_metastore
+      01-tables.sql                    # app.counterparty, app.trade, app.fx_rate
+      02-seed.sql                      # 100 counterparties, 1000 fx_rates
+      03-cdc-publication.sql           # CREATE PUBLICATION dbz_pub FOR TABLE app.counterparty
+    scripts/
+      provision-topics.sh              # idempotent kafka-topics --create
+      register-schemas.sh              # curl POST to schema-registry
+      register-connectors.sh           # curl POST to connect REST API
+      hbase-create-tables.sh
+      spark-submit-daily-volumes.sh
+    connectors/
+      debezium-counterparty.json
+      hdfs3-sink.json
+    hive/
+      ddl/
+        01-external-raw-trades.sql
+        02-external-enriched.sql
+        03-managed-daily-volumes.sql
+      queries/
+        explain-cookbook.md
+    hbase/
+      ddl/
+        counterparty.rb                # hbase shell ruby script
+    trade-service/
+      build.gradle.kts
+      Dockerfile
+      src/main/java/com/bank/fx/trade/...
+      src/main/resources/
+        application.yml
+        db/changelog/master.xml
+    enrichment-service/
+      build.gradle.kts
+      Dockerfile
+      src/main/java/com/bank/fx/enrichment/...
+      src/main/resources/application.yml
+    sanctions-service/
+      ...
+    fraud-service/
+      ...
+    spark-jobs/
+      build.gradle.kts
+      src/main/scala/com/bank/fx/spark/DailyVolumesJob.scala
+                  (or Java if you prefer; Scala is idiomatic here)
+    mr-jobs/                           # SLC-28, classic MapReduce drill
+      build.gradle.kts
+      src/main/java/com/bank/fx/mr/{TradeVolumeMapper,Reducer,Partitioner,Driver}.java
+    mm2/
+      connect-mirror-maker.properties
+    k8s/                               # optional: microservices in kind, Hadoop stays in compose
+      microservices/
+        ...
+
+==============================================================================
+PHASE 1 — INFRASTRUCTURE (Kafka KRaft cluster + Schema Registry + Hadoop)
+==============================================================================
+
+------------------------------------------------------------------------------
+File: docker-compose.yml
+------------------------------------------------------------------------------
+
+This file holds Kafka 3-broker KRaft cluster + Schema Registry + Kafka Connect
+distributed workers. Hadoop and HBase live in `docker-compose.hadoop.yml`
+(split because Hadoop containers are heavy; you can stop them when not needed).
+
+Top-level networks: one bridge network `fx-net` so all containers resolve
+each other by service name.
+
+Services:
+
+  zookeeper-hbase:                       # ONLY for HBase, NOT for Kafka
+    image: zookeeper:3.9
+    networks: [fx-net]
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: server.1=zookeeper-hbase:2888:3888;2181
+
+  kafka-broker-1: &kafka-broker
+    image: apache/kafka:3.7.0           # official image with KRaft built-in
+    networks: [fx-net]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: controller,broker        # combined mode for the lab
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-broker-1:9093,2@kafka-broker-2:9093,3@kafka-broker-3:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker-1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"   # any base64 22 chars; same on all 3
+    ports: ["9092:9092"]
+
+  kafka-broker-2:
+    <<: *kafka-broker
+    environment:
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker-2:9092
+      ...
+    ports: ["9093:9092"]
+
+  kafka-broker-3: ...
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    networks: [fx-net]
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka-broker-1:9092,PLAINTEXT://kafka-broker-2:9092,PLAINTEXT://kafka-broker-3:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8085
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: BACKWARD
+    ports: ["8085:8085"]
+    depends_on: [kafka-broker-1, kafka-broker-2, kafka-broker-3]
+
+  kafka-connect-1: &connect
+    image: confluentinc/cp-kafka-connect:7.6.0
+    networks: [fx-net]
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+      CONNECT_GROUP_ID: fx-connect-cluster
+      CONNECT_CONFIG_STORAGE_TOPIC: connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: connect-status
+      CONNECT_KEY_CONVERTER: io.confluent.connect.avro.AvroConverter
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
+      CONNECT_KEY_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8085
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8085
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect-1
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+    command: >
+      bash -c "
+        confluent-hub install --no-prompt debezium/debezium-connector-postgresql:2.7.0 &&
+        confluent-hub install --no-prompt confluentinc/kafka-connect-hdfs3:1.1.27 &&
+        /etc/confluent/docker/run
+      "
+    ports: ["8083:8083"]
+    depends_on: [schema-registry]
+
+  kafka-connect-2:
+    <<: *connect
+    environment:
+      ... CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect-2
+    ports: ["8183:8083"]
+
+WHY KRaft combined mode for the lab:
+  Production should split controller and broker roles. For a 5-hour lab
+  combined mode keeps the compose file small. Read up on dedicated controllers:
+  https://kafka.apache.org/documentation/#kraft
+
+WHY ports 9092/9093/9094 mapped to host:
+  So you can run `kafka-topics.sh --bootstrap-server localhost:9092 ...` from
+  the host. Internal traffic uses `kafka-broker-N:9092` over the bridge net.
+
+------------------------------------------------------------------------------
+File: docker-compose.hadoop.yml
+------------------------------------------------------------------------------
+
+Hadoop pseudo-distributed cluster: 1 NameNode + 2 DataNodes + 1 RM + 2 NMs +
+Hive Metastore + HiveServer2 + HBase Master + RegionServer.
+
+Use the apache/hadoop:3.3.6 image (or the older bde2020/hadoop-* images which
+are popular in tutorials but are pinned to 3.2.x — pick 3.3.6).
+
+  namenode:
+    image: apache/hadoop:3.3.6
+    hostname: namenode
+    networks: [fx-net]
+    environment:
+      ENSURE_NAMENODE_DIR: /tmp/hadoop-root/dfs/name
+    command: ["hdfs", "namenode"]
+    volumes:
+      - ./hadoop-conf:/opt/hadoop/etc/hadoop
+      - namenode-data:/tmp/hadoop-root/dfs/name
+    ports:
+      - "9870:9870"   # NameNode HTTP UI
+      - "8020:8020"   # NameNode RPC
+
+  datanode-1:
+    image: apache/hadoop:3.3.6
+    networks: [fx-net]
+    command: ["hdfs", "datanode"]
+    volumes:
+      - ./hadoop-conf:/opt/hadoop/etc/hadoop
+      - datanode-1-data:/tmp/hadoop-root/dfs/data
+
+  datanode-2: ...                       # second DataNode for replication > 1
+
+  resourcemanager:
+    image: apache/hadoop:3.3.6
+    command: ["yarn", "resourcemanager"]
+    ports: ["8088:8088"]                # YARN RM UI
+
+  nodemanager-1:
+    image: apache/hadoop:3.3.6
+    command: ["yarn", "nodemanager"]
+
+  hive-metastore:
+    image: apache/hive:3.1.3
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      SERVICE_OPTS: >-
+        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://host.docker.internal:5432/fx_settle
+        -Djavax.jdo.option.ConnectionUserName=fx
+        -Djavax.jdo.option.ConnectionPassword=fx
+    ports: ["9083:9083"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+  hive-server2:
+    image: apache/hive:3.1.3
+    environment:
+      SERVICE_NAME: hiveserver2
+      SERVICE_OPTS: >-
+        -Dhive.metastore.uris=thrift://hive-metastore:9083
+    ports: ["10000:10000"]
+    depends_on: [hive-metastore, namenode]
+
+  hbase-master:
+    image: harisekhon/hbase:2.5
+    networks: [fx-net]
+    ports: ["16010:16010", "16000:16000"]
+    environment:
+      HBASE_MANAGES_ZK: "false"
+    extra_hosts: ["zookeeper-hbase:zookeeper-hbase"]
+
+  hbase-regionserver: ...
+
+WHY a separate ZooKeeper for HBase:
+  Kafka in 3.7+ uses KRaft (no ZooKeeper). HBase still requires ZooKeeper.
+  Run a tiny single-node ZK just for HBase coordination.
+
+WHY hadoop-conf as a bind mount:
+  You'll edit `core-site.xml`, `hdfs-site.xml`, `yarn-site.xml`,
+  `mapred-site.xml`, `capacity-scheduler.xml` from the host. The image
+  reads from `/opt/hadoop/etc/hadoop`.
+
+------------------------------------------------------------------------------
+File: hadoop-conf/core-site.xml
+------------------------------------------------------------------------------
+
+  <property>
+    <name>fs.defaultFS</name>
+    <value>hdfs://namenode:8020</value>
+  </property>
+  <property>
+    <name>hadoop.proxyuser.root.hosts</name>
+    <value>*</value>
+  </property>
+  <property>
+    <name>hadoop.proxyuser.root.groups</name>
+    <value>*</value>
+  </property>
+
+------------------------------------------------------------------------------
+File: hadoop-conf/hdfs-site.xml
+------------------------------------------------------------------------------
+
+  <property>
+    <name>dfs.replication</name>
+    <value>2</value>                      # 2 DataNodes in our compose
+  </property>
+  <property>
+    <name>dfs.blocksize</name>
+    <value>134217728</value>              # 128 MB; trade-off doc below
+  </property>
+  <property>
+    <name>dfs.namenode.name.dir</name>
+    <value>/tmp/hadoop-root/dfs/name</value>
+  </property>
+  <property>
+    <name>dfs.datanode.data.dir</name>
+    <value>/tmp/hadoop-root/dfs/data</value>
+  </property>
+
+WHY block size 128 MB (and not 64 MB or 1 GB):
+  - Smaller blocks → more blocks → more NameNode metadata pressure
+    (one entry per block in NameNode RAM).
+  - Larger blocks → fewer parallel map tasks per file (1 mapper per block).
+  - 128 MB is the post-2.x default that balances both, especially for
+    columnar formats (Parquet/ORC) whose row groups are typically 64–128 MB.
+  - For Spark, the default `spark.sql.files.maxPartitionBytes` is 128 MB
+    too — so one HDFS block ≈ one Spark task, predictable parallelism.
+
+WHY replication = 2 (not 3):
+  Production HDFS = 3. Our lab has 2 DataNodes, so 2 is the practical max.
+  In docs, point at 3 as the production default; in compose you pick 2.
+
+------------------------------------------------------------------------------
+File: hadoop-conf/yarn-site.xml
+------------------------------------------------------------------------------
+
+  <property>
+    <name>yarn.resourcemanager.hostname</name>
+    <value>resourcemanager</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.capacity.root.queues</name>
+    <value>default,etl,analytics</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.capacity.root.etl.capacity</name>
+    <value>40</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.capacity.root.analytics.capacity</name>
+    <value>40</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.capacity.root.default.capacity</name>
+    <value>20</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.minimum-allocation-mb</name>
+    <value>512</value>
+  </property>
+  <property>
+    <name>yarn.scheduler.maximum-allocation-mb</name>
+    <value>4096</value>
+  </property>
+
+WHY three queues:
+  - `etl`: Spark daily volumes job (predictable, schedulable)
+  - `analytics`: ad-hoc Hive queries (interactive, may starve etl if no caps)
+  - `default`: catch-all for misbehaving submissions
+  - Capacities sum to 100; each queue can borrow when others are idle
+    via elasticity (max-capacity), demonstrate via two parallel submissions.
+
+==============================================================================
+PHASE 2 — POSTGRES + AVRO + TOPICS
+==============================================================================
+
+------------------------------------------------------------------------------
+File: sql/00-schema.sql
+------------------------------------------------------------------------------
+
+  CREATE DATABASE fx_settle;
+  \c fx_settle;
+  CREATE SCHEMA IF NOT EXISTS app;
+  CREATE SCHEMA IF NOT EXISTS hive_metastore;     -- consumed by Hive Metastore container
+
+  ALTER SYSTEM SET wal_level = logical;
+  ALTER SYSTEM SET max_replication_slots = 4;
+  ALTER SYSTEM SET max_wal_senders = 4;
+  -- restart postgres after ALTER SYSTEM!
+
+------------------------------------------------------------------------------
+File: sql/01-tables.sql
+------------------------------------------------------------------------------
+
+  CREATE TABLE app.counterparty (
+    id          BIGINT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    country     TEXT NOT NULL,
+    sanctioned  BOOLEAN NOT NULL DEFAULT false,
+    risk_score  INT NOT NULL DEFAULT 50,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE app.trade (
+    id              UUID PRIMARY KEY,
+    counterparty_id BIGINT NOT NULL REFERENCES app.counterparty(id),
+    pair            TEXT NOT NULL,
+    amount          NUMERIC(18, 4) NOT NULL,
+    side            TEXT NOT NULL CHECK (side IN ('BUY','SELL')),
+    submitted_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE app.fx_rate (
+    pair        TEXT NOT NULL,
+    rate        NUMERIC(18,8) NOT NULL,
+    valid_from  TIMESTAMPTZ NOT NULL,
+    valid_to    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (pair, valid_from)
+  );
+
+  CREATE TABLE app.idempotency_key (
+    key             TEXT PRIMARY KEY,
+    response_body   TEXT NOT NULL,
+    response_status INT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE INDEX idx_trade_counterparty ON app.trade(counterparty_id);
+
+------------------------------------------------------------------------------
+File: sql/03-cdc-publication.sql
+------------------------------------------------------------------------------
+
+  CREATE PUBLICATION dbz_pub FOR TABLE app.counterparty;
+
+  -- inspect:  SELECT * FROM pg_publication_tables;
+
+WHY a separate publication:
+  Debezium pgoutput plugin reads from a publication. Publications are
+  table-level, so we can include only `counterparty` (don't need `trade` or
+  `fx_rate` over CDC — `trade` flows directly via Kafka producer in
+  trade-service; `fx_rate` is loaded via console producer for the lab).
+
+------------------------------------------------------------------------------
+File: schemas/Trade.avsc
+------------------------------------------------------------------------------
+
+  {
+    "namespace": "com.bank.fx.events",
+    "type": "record",
+    "name": "Trade",
+    "fields": [
+      { "name": "id", "type": "string" },
+      { "name": "counterpartyId", "type": "long" },
+      { "name": "pair", "type": "string" },
+      { "name": "amount",
+        "type": { "type": "bytes", "logicalType": "decimal", "precision": 18, "scale": 4 } },
+      { "name": "side", "type": { "type": "enum", "name": "Side", "symbols": ["BUY", "SELL"] } },
+      { "name": "submittedAt",
+        "type": { "type": "long", "logicalType": "timestamp-millis" } }
+    ]
+  }
+
+NOTE on Avro decimal:
+  Avro logical decimals are encoded as `bytes` with scale/precision in the
+  schema. Kafka Connect HDFS sink + Parquet handles this natively. Postgres
+  NUMERIC and Java BigDecimal map cleanly. Don't use `double` for money.
+
+------------------------------------------------------------------------------
+File: schemas/EnrichedTrade.avsc
+------------------------------------------------------------------------------
+
+  {
+    "namespace": "com.bank.fx.events",
+    "type": "record",
+    "name": "EnrichedTrade",
+    "fields": [
+      { "name": "trade", "type": "com.bank.fx.events.Trade" },
+      { "name": "counterparty", "type": "com.bank.fx.events.Counterparty" },
+      { "name": "rate",
+        "type": { "type": "bytes", "logicalType": "decimal", "precision": 18, "scale": 8 } },
+      { "name": "valuationUsd",
+        "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 4 } },
+      { "name": "staleRate", "type": "boolean", "default": false }
+    ]
+  }
+
+  // imports: schemas referencing other records need composite registration
+  // via Schema Registry's "references" field, OR you can inline records
+  // (simpler for a lab).
+
+------------------------------------------------------------------------------
+File: scripts/provision-topics.sh
+------------------------------------------------------------------------------
+
+  #!/usr/bin/env bash
+  set -euo pipefail
+  BS="${BOOTSTRAP:-localhost:9092}"
+
+  function create() {
+    local name=$1 partitions=$2 rf=$3 policy=${4:-delete}
+    docker exec kafka-broker-1 kafka-topics.sh \
+      --bootstrap-server kafka-broker-1:9092 \
+      --create --if-not-exists \
+      --topic "$name" \
+      --partitions "$partitions" \
+      --replication-factor "$rf" \
+      --config "cleanup.policy=$policy" \
+      --config "min.insync.replicas=2"
+  }
+
+  create trades.raw.v1       12 3 delete
+  create trades.enriched.v1  12 3 delete
+  create trades.screened.v1  12 3 delete
+  create alerts.v1            6 3 delete
+  create audit.v1             6 3 delete
+  create fx.rates.v1          3 3 compact
+  create counterparties.v1    6 3 compact
+  create dlq.hdfs.v1          3 3 delete
+
+WHY 12 partitions for trades:
+  Throughput bound by partition count (one consumer in a group per partition).
+  12 leaves room for parallel Streams instances and matches `tasks.max=12`
+  for Connect HDFS sink. Pick by expected peak / per-partition throughput;
+  12 is fine for a lab.
+
+WHY compacted `fx.rates.v1` and `counterparties.v1`:
+  These are KTable inputs (snapshot semantics). Compaction keeps only the
+  latest value per key forever — so a Streams app starting from scratch can
+  rebuild full state from the topic without scanning years of deletes.
+
+------------------------------------------------------------------------------
+File: scripts/register-schemas.sh
+------------------------------------------------------------------------------
+
+  #!/usr/bin/env bash
+  for s in Trade FxRate Counterparty EnrichedTrade FraudAlert; do
+    SCHEMA=$(jq -c '.' "schemas/${s}.avsc")
+    SUBJECT="trades.${s,,}.v1-value"
+    curl -sS -X POST \
+      -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+      --data "{\"schema\": ${SCHEMA@Q}, \"schemaType\": \"AVRO\"}" \
+      "http://localhost:8085/subjects/${SUBJECT}/versions"
+  done
+
+WHY a script and not Spring auto-registration:
+  Auto-registration ON in production is dangerous (a misconfigured client
+  registers an incompatible schema). For the lab, set
+  `auto.register.schemas=false` in client configs and register manually
+  via this script — that's the production pattern.
+
+==============================================================================
+PHASE 3 — TRADE-SERVICE (idempotent + transactional Avro producer)
+==============================================================================
+
+------------------------------------------------------------------------------
+File: trade-service/src/main/resources/application.yml
+------------------------------------------------------------------------------
+
+  spring:
+    datasource:
+      url: jdbc:postgresql://host.docker.internal:5432/fx_settle
+      username: fx
+      password: fx
+    jpa:
+      hibernate.ddl-auto: validate
+    liquibase.change-log: classpath:db/changelog/master.xml
+
+    kafka:
+      bootstrap-servers: kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+      producer:
+        acks: all
+        properties:
+          enable.idempotence: true
+          max.in.flight.requests.per.connection: 5
+          retries: 2147483647
+          delivery.timeout.ms: 120000
+          schema.registry.url: http://schema-registry:8085
+          auto.register.schemas: false
+          use.latest.version: true
+        key-serializer: org.apache.kafka.common.serialization.LongSerializer
+        value-serializer: io.confluent.kafka.serializers.KafkaAvroSerializer
+        transaction-id-prefix: trade-tx-
+
+  hbase:
+    zookeeper.quorum: zookeeper-hbase
+    zookeeper.property.clientPort: 2181
+
+WHY transactional.id.prefix and not a fixed id:
+  Spring Kafka generates `<prefix><application-instance>` per producer
+  factory invocation. With multiple replicas of trade-service in K8s, each
+  pod gets a distinct id → producer fencing works (newer instance fences
+  the previous one with the same id).
+
+WHY auto.register.schemas=false:
+  See above — schemas registered out-of-band by the CI pipeline.
+
+------------------------------------------------------------------------------
+File: trade-service KafkaConfig.java
+------------------------------------------------------------------------------
+
+  @Configuration
+  @EnableKafka
+  public class KafkaConfig {
+
+    @Bean
+    public ProducerFactory<Long, Trade> tradeProducerFactory(KafkaProperties props) {
+      var factory = new DefaultKafkaProducerFactory<Long, Trade>(props.buildProducerProperties(null));
+      factory.setTransactionIdPrefix(props.getProducer().getTransactionIdPrefix());
+      return factory;
+    }
+
+    @Bean
+    public KafkaTemplate<Long, Trade> tradeKafkaTemplate(ProducerFactory<Long, Trade> pf) {
+      return new KafkaTemplate<>(pf);
+    }
+
+    @Bean
+    public KafkaTransactionManager<Long, Trade> kafkaTm(ProducerFactory<Long, Trade> pf) {
+      return new KafkaTransactionManager<>(pf);
+    }
+
+    @Bean
+    public ChainedKafkaTransactionManager<?, ?> chainedTm(
+        JpaTransactionManager jpaTm, KafkaTransactionManager<?, ?> kafkaTm) {
+      return new ChainedKafkaTransactionManager<>(kafkaTm, jpaTm);
+    }
+  }
+
+WHY ChainedKafkaTransactionManager:
+  Best-effort 1.5PC across Postgres + Kafka:
+  - Kafka transaction starts and commits *first* (outer)
+  - JPA transaction commits *second* (inner)
+  - If JPA commit fails after Kafka commit, the event was published but the
+    DB row is missing → for our domain this is acceptable (compensating logic
+    in downstream: fraud-service would see a trade that doesn't exist in the
+    operational DB; rare, mitigated by retries on idempotency key).
+  - Real production exactly-once across two systems requires the outbox
+    pattern (Debezium picks up the outbox table → Kafka). Mention both,
+    pick chained for the lab simplicity.
+
+------------------------------------------------------------------------------
+File: trade-service TradeService.java
+------------------------------------------------------------------------------
+
+  @Service
+  public class TradeService {
+    private final TradeRepository repo;
+    private final KafkaTemplate<Long, Trade> kafka;
+    private final HbaseCounterpartyClient hbase;
+    private final IdempotencyRepo idemRepo;
+
+    @Transactional("chainedTm")
+    public TradeResponse submit(SubmitTradeRequest req, String idemKey) {
+      var existing = idemRepo.findById(idemKey);
+      if (existing.isPresent()) return existing.get().asResponse();
+
+      var profile = hbase.lookup(req.counterpartyId())
+          .orElseThrow(() -> new CounterpartyNotFound(req.counterpartyId()));
+
+      var entity = TradeEntity.from(req, profile);
+      repo.save(entity);
+
+      var event = AvroMapper.toAvro(entity, profile);
+      kafka.send("trades.raw.v1", entity.getCounterpartyId(), event);
+
+      idemRepo.save(new IdempotencyEntity(idemKey, entity.toResponse()));
+      return entity.toResponse();
+    }
+  }
+
+KEY POINT — ordering inside @Transactional("chainedTm"):
+  - `repo.save(entity)` → Postgres INSERT (bound to JPA tx)
+  - `kafka.send(...)`   → buffered in Kafka tx
+  - exit method → ChainedKafkaTransactionManager commits Kafka first, then JPA.
+  - If Kafka commit fails, JPA rolls back — both clean.
+  - If JPA commit fails after Kafka commit → orphan event (mitigation above).
+
+------------------------------------------------------------------------------
+File: trade-service HbaseCounterpartyClient.java
+------------------------------------------------------------------------------
+
+  @Component
+  public class HbaseCounterpartyClient {
+    private final Connection connection;
+
+    public Optional<Counterparty> lookup(long id) {
+      try (var table = connection.getTable(TableName.valueOf("counterparty"))) {
+        var get = new Get(Bytes.toBytes(id));
+        get.addFamily(Bytes.toBytes("profile"));
+        var result = table.get(get);
+        if (result.isEmpty()) return Optional.empty();
+        return Optional.of(toDomain(result));
+      } catch (IOException e) {
+        throw new HbaseException(e);
+      }
+    }
+  }
+
+WHY HBase row key = Bytes.toBytes(long id):
+  - Lex-sorted by row key. Sequential `id` values cluster into one region →
+    hot region. For a small lab it's fine, but in production you would:
+      - Reverse the timestamp portion of a composite row key, or
+      - Salt the prefix: `byte salt = (byte)(id % 16); rowKey = salt || id`,
+        and pre-split on the salt boundary. Trade-off: scans by id range
+        become more expensive.
+
+==============================================================================
+PHASE 4 — DEBEZIUM CDC + ENRICHMENT-SERVICE STREAMS TOPOLOGY
+==============================================================================
+
+------------------------------------------------------------------------------
+File: connectors/debezium-counterparty.json
+------------------------------------------------------------------------------
+
+  {
+    "name": "debezium-counterparty",
+    "config": {
+      "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+      "tasks.max": "1",
+      "database.hostname": "host.docker.internal",
+      "database.port": "5432",
+      "database.user": "fx",
+      "database.password": "fx",
+      "database.dbname": "fx_settle",
+      "topic.prefix": "fx",
+      "plugin.name": "pgoutput",
+      "publication.name": "dbz_pub",
+      "slot.name": "fx_slot",
+      "schema.include.list": "app",
+      "table.include.list": "app.counterparty",
+      "key.converter": "org.apache.kafka.connect.converters.LongConverter",
+      "value.converter": "io.confluent.connect.avro.AvroConverter",
+      "value.converter.schema.registry.url": "http://schema-registry:8085",
+      "transforms": "unwrap,route",
+      "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+      "transforms.unwrap.drop.tombstones": "false",
+      "transforms.unwrap.delete.handling.mode": "rewrite",
+      "transforms.route.type": "org.apache.kafka.connect.transforms.RegexRouter",
+      "transforms.route.regex": "fx\\.app\\.counterparty",
+      "transforms.route.replacement": "counterparties.v1",
+      "errors.tolerance": "all",
+      "errors.deadletterqueue.topic.name": "dlq.cdc.v1",
+      "errors.deadletterqueue.context.headers.enable": "true"
+    }
+  }
+
+WHY pgoutput (and not wal2json):
+  Built-in to Postgres 10+; no extra extension to install. Better
+  production support than the third-party plugins.
+
+WHY ExtractNewRecordState SMT:
+  Debezium emits an envelope `{op, before, after, source, ts_ms, ...}`.
+  Downstream Streams consumers want the flat `after` payload.
+  `ExtractNewRecordState` does that and also handles tombstones for compacted
+  topics (DELETE → key + null value → log.cleaner removes the key after
+  `delete.retention.ms`).
+
+------------------------------------------------------------------------------
+File: enrichment-service EnrichmentTopology.java
+------------------------------------------------------------------------------
+
+  @Configuration
+  @EnableKafkaStreams
+  public class EnrichmentTopology {
+
+    @Bean
+    public KStream<Long, EnrichedTrade> buildTopology(StreamsBuilder builder) {
+
+      // Counterparties as a GlobalKTable: every Streams instance has the full table.
+      // No co-partitioning required → simpler, but every instance pays memory cost.
+      GlobalKTable<Long, Counterparty> counterparties = builder.globalTable(
+          "counterparties.v1",
+          Consumed.with(Serdes.Long(), CounterpartySerde.get()),
+          Materialized.as("counterparties-store")
+      );
+
+      // FX rates as a normal KTable, partitioned by currency pair
+      KTable<String, FxRate> fxRates = builder.table(
+          "fx.rates.v1",
+          Consumed.with(Serdes.String(), FxRateSerde.get()),
+          Materialized.as("fx-rates-store")
+      );
+
+      KStream<Long, Trade> rawTrades = builder.stream(
+          "trades.raw.v1",
+          Consumed.with(Serdes.Long(), TradeSerde.get())
+      );
+
+      KStream<String, TradeWithCounterparty> joinedCp = rawTrades
+          .leftJoin(
+              counterparties,
+              (key, trade) -> trade.getCounterpartyId(),
+              TradeWithCounterparty::new
+          )
+          .filter((k, v) -> v.counterparty() != null)
+          // re-key to currency pair to align with fxRates partitioning
+          .map((k, v) -> KeyValue.pair(v.trade().getPair(), v));
+
+      // join on pair → must be co-partitioned with fxRates
+      KStream<Long, EnrichedTrade> enriched = joinedCp
+          .leftJoin(
+              fxRates,
+              (twc, rate) -> {
+                var stale = rate == null || rate.validTo().isBefore(Instant.now());
+                var rateValue = rate == null ? BigDecimal.ZERO : rate.rate();
+                var usd = twc.trade().getAmount().multiply(rateValue);
+                return new EnrichedTrade(twc.trade(), twc.counterparty(), rateValue, usd, stale);
+              }
+          )
+          // re-key back to counterparty id for downstream consumers
+          .selectKey((pair, et) -> et.trade().getCounterpartyId());
+
+      enriched.to("trades.enriched.v1",
+          Produced.with(Serdes.Long(), EnrichedTradeSerde.get()));
+
+      return enriched;
+    }
+  }
+
+KEY POINTS:
+  - GlobalKTable join is non-windowed and one-sided: it only emits when the
+    KStream side advances. So a counterparty change AFTER a trade does NOT
+    re-emit. That's the right semantics for a snapshot lookup.
+  - The KTable join requires co-partitioning. We re-key the stream to `pair`
+    before joining; under the hood Streams does an automatic repartition
+    (creates an internal repartition topic).
+  - `processing.guarantee=exactly_once_v2` (set in application.yml) makes
+    the consume + state update + produce atomic, including offset commit.
+  - State stores: `counterparties-store`, `fx-rates-store`, plus internal
+    `*-state-store-changelog` topics. On restart, state restored from
+    changelog, not from the source topics.
+
+------------------------------------------------------------------------------
+File: enrichment-service application.yml
+------------------------------------------------------------------------------
+
+  spring:
+    kafka:
+      streams:
+        application-id: enrichment-svc-v1
+        bootstrap-servers: kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+        properties:
+          processing.guarantee: exactly_once_v2
+          commit.interval.ms: 100
+          num.standby.replicas: 1
+          replication.factor: 3
+          schema.registry.url: http://schema-registry:8085
+          state.dir: /var/lib/streams/enrichment
+
+WHY application-id is so important:
+  - Becomes the consumer group id and the prefix of all internal topic
+    names (`<app-id>-<store>-changelog`, `<app-id>-<repartition-name>-repartition`).
+  - Changing it ⇒ Streams thinks it's a brand-new app. State stores rebuilt
+    from scratch, offsets reset. NEVER change in prod without a planned reset.
+  - Use `kafka-streams-application-reset.sh --application-id enrichment-svc-v1`
+    to wipe state cleanly when you intentionally do.
+
+==============================================================================
+PHASE 5 — SANCTIONS-SERVICE (consume-process-produce, exactly-once)
+==============================================================================
+
+  @Component
+  public class SanctionsListener {
+    private final KafkaTemplate<Long, EnrichedTrade> kafka;
+
+    @KafkaListener(topics = "trades.enriched.v1",
+                   containerFactory = "sanctionsContainerFactory")
+    public void onMessage(ConsumerRecord<Long, EnrichedTrade> record,
+                          Acknowledgment ack) {
+      var enriched = record.value();
+      if (enriched.counterparty().sanctioned()) {
+        kafka.send("audit.v1", record.key(), buildAuditEvent(enriched, "SANCTIONED"));
+        // dropped from the screened pipeline
+      } else {
+        kafka.send("trades.screened.v1", record.key(), enriched);
+      }
+      ack.acknowledge();
+    }
+  }
+
+  // factory: read_committed + transactional template + sendOffsetsToTransaction
+
+CRITICAL: the listener must run inside a Kafka tx so that:
+  (1) the produce to `screened` or `audit`
+  (2) the consumer offset commit
+go to the same transaction. Spring Kafka does this automatically when:
+  - container factory's `transactionManager` is set to KafkaTransactionManager
+  - listener throws nothing (returns normally)
+
+  @Bean
+  public ConcurrentKafkaListenerContainerFactory<Long, EnrichedTrade>
+        sanctionsContainerFactory(ConsumerFactory<Long, EnrichedTrade> cf,
+                                  KafkaTemplate<Long, EnrichedTrade> tpl) {
+    var factory = new ConcurrentKafkaListenerContainerFactory<Long, EnrichedTrade>();
+    factory.setConsumerFactory(cf);
+    factory.getContainerProperties().setEosMode(EOSMode.V2);
+    factory.getContainerProperties().setKafkaAwareTransactionManager(
+        new KafkaTransactionManager<>(tpl.getProducerFactory()));
+    factory.getContainerProperties().setAckMode(AckMode.RECORD);
+    factory.getContainerProperties().getKafkaConsumerProperties()
+        .put("isolation.level", "read_committed");
+    return factory;
+  }
+
+WHY EOSMode.V2:
+  Equivalent to `processing.guarantee=exactly_once_v2`. V2 fixes the issue
+  where V1 needed one producer per input partition (didn't scale). V2 uses
+  one producer with a single transactional id but tracks per-partition
+  offsets via a single coordinator.
+
+==============================================================================
+PHASE 6 — FRAUD-SERVICE (sliding window + suppression)
+==============================================================================
+
+  KStream<Long, EnrichedTrade> screened = builder.stream("trades.screened.v1",
+      Consumed.with(Serdes.Long(), EnrichedTradeSerde.get()));
+
+  KStream<Windowed<Long>, BigDecimal> volumes = screened
+      .groupByKey(Grouped.with(Serdes.Long(), EnrichedTradeSerde.get()))
+      .windowedBy(SlidingWindows.ofTimeDifferenceAndGrace(
+          Duration.ofMinutes(5), Duration.ofSeconds(30)))
+      .aggregate(
+          () -> BigDecimal.ZERO,
+          (key, et, agg) -> agg.add(et.valuationUsd()),
+          Materialized.<Long, BigDecimal, WindowStore<Bytes, byte[]>>as("volume-window-store")
+              .withKeySerde(Serdes.Long())
+              .withValueSerde(BigDecimalSerde.get())
+      )
+      .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()))
+      .toStream();
+
+  volumes
+      .filter((wKey, sum) -> sum.compareTo(new BigDecimal("10000000")) > 0)
+      .map((wKey, sum) -> KeyValue.pair(
+          wKey.key(),
+          new FraudAlert(wKey.key(), wKey.window().start(), wKey.window().end(), sum)))
+      .to("alerts.v1", Produced.with(Serdes.Long(), FraudAlertSerde.get()));
+
+KEY POINTS — windowing:
+  - SlidingWindows ofTimeDifferenceAndGrace(5m, 30s):
+      * Window covers [event_time - 5m, event_time]
+      * Late events within 30s grace still update the window
+      * Late events past grace dropped (visible in `dropped-records-rate`)
+  - Without `.suppress(...)`, Streams emits an update for every aggregate
+    change → noisy alerts. Suppression buffers and emits one final value
+    per window when the window closes.
+  - Buffer config `unbounded()` is fine for low-cardinality keys (counterparty
+    ids). For high cardinality, use `BufferConfig.maxRecords(N).shutDownWhenFull()`
+    and tune.
+  - Stream time advances based on event timestamps. If no new events arrive
+    in a partition, windows for that partition won't close. Mitigate with
+    `WALL_CLOCK_TIME` punctuator if needed.
+
+==============================================================================
+PHASE 7 — KAFKA CONNECT HDFS3 SINK
+==============================================================================
+
+------------------------------------------------------------------------------
+File: connectors/hdfs3-sink.json
+------------------------------------------------------------------------------
+
+  {
+    "name": "hdfs3-sink-trades",
+    "config": {
+      "connector.class": "io.confluent.connect.hdfs3.Hdfs3SinkConnector",
+      "tasks.max": "3",
+      "topics": "trades.raw.v1,trades.enriched.v1,alerts.v1",
+      "hdfs.url": "hdfs://namenode:8020",
+      "logs.dir": "/fx/_logs",
+      "topics.dir": "/fx",
+      "format.class": "io.confluent.connect.hdfs3.parquet.ParquetFormat",
+      "partitioner.class": "io.confluent.connect.storage.partitioner.TimeBasedPartitioner",
+      "path.format": "'dt'=YYYY-MM-dd/'hour'=HH",
+      "partition.duration.ms": "3600000",
+      "locale": "en-US",
+      "timezone": "UTC",
+      "flush.size": "1000",
+      "rotate.interval.ms": "60000",
+      "key.converter": "io.confluent.connect.avro.AvroConverter",
+      "value.converter": "io.confluent.connect.avro.AvroConverter",
+      "key.converter.schema.registry.url": "http://schema-registry:8085",
+      "value.converter.schema.registry.url": "http://schema-registry:8085",
+      "errors.tolerance": "all",
+      "errors.deadletterqueue.topic.name": "dlq.hdfs.v1",
+      "schema.compatibility": "BACKWARD"
+    }
+  }
+
+WHY flush.size=1000 AND rotate.interval.ms=60000:
+  - flush.size: max records per file (avoid many tiny files).
+  - rotate.interval.ms: time-based rotation (close file even if size not hit).
+  - First condition met wins. Without rotate.interval.ms, low-traffic topics
+    keep accumulating into one open file forever → can't query in Hive.
+  - Output path: /fx/topics/trades.raw.v1/dt=2026-05-08/hour=14/<topic>+<part>+<offset-start>.parquet
+
+WHY ParquetFormat (vs AvroFormat or JsonFormat):
+  - Hive + Spark + Presto + Impala all read Parquet natively.
+  - Columnar → predicate pushdown, projection pushdown, ~5–10x compression.
+  - Trade-off: more CPU on the sink writer; OK because Connect workers can
+    scale horizontally (`tasks.max=3` for our 12-partition topics).
+
+==============================================================================
+PHASE 8 — HIVE EXTERNAL TABLES, MANAGED ACID, EXPLAIN COOKBOOK
+==============================================================================
+
+------------------------------------------------------------------------------
+File: hive/ddl/01-external-raw-trades.sql
+------------------------------------------------------------------------------
+
+  CREATE EXTERNAL TABLE IF NOT EXISTS raw_trades (
+      id              STRING,
+      counterpartyId  BIGINT,
+      pair            STRING,
+      amount          DECIMAL(18, 4),
+      side            STRING,
+      submittedAt     TIMESTAMP
+  )
+  PARTITIONED BY (dt STRING, hour STRING)
+  STORED AS PARQUET
+  LOCATION 'hdfs://namenode:8020/fx/topics/trades.raw.v1/'
+  TBLPROPERTIES ('parquet.compression'='SNAPPY');
+
+  MSCK REPAIR TABLE raw_trades;
+
+WHY EXTERNAL:
+  Drop the table → metadata removed but `/fx/topics/trades.raw.v1/` files
+  remain in HDFS. Critical for compliance archives.
+
+WHY PARTITIONED BY (dt, hour):
+  Connect HDFS sink wrote files into `dt=YYYY-MM-dd/hour=HH/`. Hive reads
+  directory naming when you `MSCK REPAIR` → registers each subdir as a
+  partition. Queries with `WHERE dt='2026-05-08'` prune to one day's worth.
+
+------------------------------------------------------------------------------
+File: hive/ddl/03-managed-daily-volumes.sql
+------------------------------------------------------------------------------
+
+  CREATE TABLE IF NOT EXISTS analytics.daily_counterparty_volumes (
+      counterpartyId BIGINT,
+      totalUsd       DECIMAL(20, 4),
+      tradeCount     BIGINT,
+      avgUsd         DECIMAL(20, 4)
+  )
+  PARTITIONED BY (dt STRING)
+  CLUSTERED BY (counterpartyId) INTO 16 BUCKETS
+  STORED AS ORC
+  TBLPROPERTIES (
+    'transactional'='true',
+    'transactional_properties'='default'
+  );
+
+WHY MANAGED + ORC + bucketing:
+  - ACID transactional tables in Hive require ORC + bucketing.
+  - 16 buckets ⇒ 16 files per partition. With 100 counterparties and 16
+    buckets, ~6 counterparties per bucket → predictable per-bucket file size.
+  - ORC has built-in bloom filters, column statistics, predicate pushdown.
+    Hive vectorized execution reads 1024 rows at a time → 5–10x speedup
+    for analytical queries.
+
+------------------------------------------------------------------------------
+File: hive/queries/explain-cookbook.md
+------------------------------------------------------------------------------
+
+  ### 1. Partition pruning
+
+  -- before (no partition filter)
+  EXPLAIN SELECT count(*) FROM raw_trades;
+  -- Plan: scans ALL partitions. # files: thousands.
+
+  -- after
+  EXPLAIN SELECT count(*) FROM raw_trades WHERE dt='2026-05-08';
+  -- Plan: "Partition Filter: dt = '2026-05-08'", reads only 24 hour subdirs.
+  -- # files: ~24 * (partitions per topic / hours per day).
+
+  ### 2. ORC predicate pushdown
+
+  EXPLAIN SELECT counterpartyId, sum(amount) FROM raw_trades
+   WHERE dt='2026-05-08' AND amount > 1000000 GROUP BY counterpartyId;
+  -- Look for "PUSHDOWN PREDICATE: (amount > 1000000)" in operator tree.
+  -- ORC reader skips entire row groups whose min/max stats don't match.
+
+  ### 3. Vectorization
+
+  SET hive.vectorized.execution.enabled = true;
+  -- Without: ~30s; with: ~5s on the same data set (note in EXPLAIN: VECTORIZATION).
+
+  ### 4. Bucket join
+
+  -- raw_trades NOT bucketed, daily_counterparty_volumes bucketed by counterpartyId.
+  -- Joining bucket-vs-non-bucket → full shuffle.
+  -- Bucket the source (CTAS bucketed copy) → bucketed map join.
+
+  ### 5. Spark broadcast join
+
+  spark.sql(""" SELECT /*+ BROADCAST(c) */ ...
+                  FROM raw_trades t JOIN counterparty c ON t.counterpartyId = c.id """)
+  -- Plan: BroadcastHashJoin + BroadcastExchange — small side broadcast,
+  -- big side scanned once, no shuffle.
+
+==============================================================================
+PHASE 9 — SPARK ON YARN (DailyVolumesJob)
+==============================================================================
+
+------------------------------------------------------------------------------
+File: spark-jobs/src/main/scala/com/bank/fx/spark/DailyVolumesJob.scala
+------------------------------------------------------------------------------
+
+  object DailyVolumesJob {
+    def main(args: Array[String]): Unit = {
+      val dt = args(0)  // yyyy-MM-dd
+      val spark = SparkSession.builder()
+        .appName(s"DailyVolumes-$dt")
+        .enableHiveSupport()
+        .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.adaptive.skewJoin.enabled", "true")
+        .config("spark.sql.shuffle.partitions", "64")
+        .getOrCreate()
+
+      import spark.implicits._
+
+      val trades = spark.sql(
+        s"""SELECT counterpartyId, amount, pair
+              FROM raw_trades
+             WHERE dt = '$dt'""")
+
+      // Counterparty profile: small (~100 rows) → broadcast
+      val cp = spark.table("counterparty_profile")    // Hive-managed mirror
+      val joined = trades.join(broadcast(cp), Seq("counterpartyId"))
+        .withColumn("usd",
+          when($"pair" === "USD/RUB", $"amount" / $"rate")
+            .otherwise($"amount" * $"rate"))
+
+      val agg = joined.groupBy($"counterpartyId")
+        .agg(
+          sum($"usd").as("totalUsd"),
+          count(lit(1)).as("tradeCount"),
+          avg($"usd").as("avgUsd"))
+        .withColumn("dt", lit(dt))
+
+      agg.write
+        .mode(SaveMode.Overwrite)
+        .insertInto("analytics.daily_counterparty_volumes")
+    }
+  }
+
+WHY broadcast(cp):
+  - Counterparty profile is tiny. Broadcasting it sends the 100 rows once
+    per executor; the trades dataframe (millions of rows) is hash-joined
+    locally → no shuffle.
+  - Broadcast threshold default is 10 MB (`spark.sql.autoBroadcastJoinThreshold`).
+    Force with the `broadcast(...)` hint so the planner doesn't fall back
+    to sort-merge if statistics are missing.
+
+WHY AQE (Adaptive Query Execution):
+  - `spark.sql.adaptive.enabled=true`: at runtime, Spark replans based on
+    actual data sizes (e.g., switches to broadcast if one side turned out small).
+  - `skewJoin.enabled=true`: detects skewed partitions, splits them.
+
+WHY shuffle.partitions=64 (default 200):
+  - 200 is too many for a small lab cluster; many empty partitions waste
+    scheduling overhead. Tune to ~2–3x cores in the cluster.
+  - In production, AQE coalesces shuffle partitions automatically — this
+    knob becomes less critical with `spark.sql.adaptive.coalescePartitions.enabled`.
+
+------------------------------------------------------------------------------
+File: scripts/spark-submit-daily-volumes.sh
+------------------------------------------------------------------------------
+
+  spark-submit \
+    --master yarn \
+    --deploy-mode cluster \
+    --queue etl \
+    --executor-memory 2G \
+    --num-executors 2 \
+    --conf spark.sql.hive.metastore.uris=thrift://hive-metastore:9083 \
+    --class com.bank.fx.spark.DailyVolumesJob \
+    /opt/spark-jobs.jar 2026-05-08
+
+==============================================================================
+PHASE 10 — HBASE (counterparty profile + lookup)
+==============================================================================
+
+------------------------------------------------------------------------------
+File: hbase/ddl/counterparty.rb (run via `hbase shell counterparty.rb`)
+------------------------------------------------------------------------------
+
+  create 'counterparty',
+    { NAME => 'profile', BLOOMFILTER => 'ROW', COMPRESSION => 'SNAPPY',
+      BLOCKCACHE => true, DATA_BLOCK_ENCODING => 'FAST_DIFF' },
+    { NAME => 'agg', IN_MEMORY => true, BLOOMFILTER => 'ROW', VERSIONS => 1 },
+    { SPLITS => [ Bytes.toBytes(20).to_s,
+                  Bytes.toBytes(40).to_s,
+                  Bytes.toBytes(60).to_s,
+                  Bytes.toBytes(80).to_s ] }
+
+WHY two column families:
+  - `profile`: read-mostly counterparty metadata; BloomFilter ROW makes
+    point GETs avoid disk reads.
+  - `agg`: pre-computed aggregates updated by Spark (or trigger from
+    daily_counterparty_volumes). `IN_MEMORY=true` hints the cache priority
+    so hot aggregates stay in BlockCache.
+  - Different access patterns per CF → different config (compression,
+    block size, bloom). Don't put everything in one CF.
+
+WHY pre-split with SPLITS:
+  - Without splits, the table starts as one region. All writes hit it →
+    hot region → eventually splits, but during the first hot phase
+    throughput is bad.
+  - We pre-split into 5 regions by counterpartyId boundaries. Writes
+    distribute uniformly from t=0.
+
+WHY VERSIONS => 1 on `agg`:
+  - HBase keeps multiple versions per cell by default (3 in 2.x). For
+    aggregates we don't need history → save space.
+
+==============================================================================
+PHASE 11 — MIRRORMAKER 2 (DR replication)
+==============================================================================
+
+------------------------------------------------------------------------------
+File: mm2/connect-mirror-maker.properties
+------------------------------------------------------------------------------
+
+  clusters = primary, dr
+
+  primary.bootstrap.servers = kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092
+  dr.bootstrap.servers      = dr-broker-1:9192
+
+  primary->dr.enabled        = true
+  primary->dr.topics         = trades\.raw\.v1, alerts\.v1, counterparties\.v1
+  primary->dr.groups         = .*
+  primary->dr.emit.heartbeats.enabled = true
+  primary->dr.emit.checkpoints.enabled = true
+
+  replication.policy.class = org.apache.kafka.connect.mirror.IdentityReplicationPolicy
+  # default would prefix with "primary." — IdentityReplicationPolicy keeps the original name.
+
+  replication.factor = 1
+  checkpoints.topic.replication.factor = 1
+  heartbeats.topic.replication.factor  = 1
+  offset-syncs.topic.replication.factor = 1
+
+  tasks.max = 2
+  refresh.topics.interval.seconds = 30
+
+WHY IdentityReplicationPolicy:
+  - DefaultReplicationPolicy renames `trades.raw.v1` → `primary.trades.raw.v1`
+    on DR. Failover requires consumers to switch topic names — operationally
+    annoying. Identity keeps names; trade-off: prevents cycles in
+    active-active setups (where you DO want different names to detect loops).
+
+WHY enable.emit.checkpoints:
+  - MirrorCheckpointConnector writes consumer-group offsets translated to
+    DR offsets in `<group>.checkpoints.internal`. After failover, run
+    `RemoteClusterUtils.translateOffsets(...)` or `kafka-consumer-groups
+    --reset-offsets --to-datetime` based on checkpoint timestamps.
+
+==============================================================================
+PHASE 12 — TESTS
+==============================================================================
+
+------------------------------------------------------------------------------
+TopologyTestDriver — enrichment-service unit test
+------------------------------------------------------------------------------
+
+  @Test
+  void enrichesTradeWithCounterpartyAndRate() {
+    var props = new Properties();
+    props.put(StreamsConfig.APPLICATION_ID_CONFIG, "test");
+    props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+
+    var builder = new StreamsBuilder();
+    new EnrichmentTopology().buildTopology(builder);
+    try (var driver = new TopologyTestDriver(builder.build(), props)) {
+
+      var counterparties = driver.createInputTopic("counterparties.v1",
+          new LongSerializer(), counterpartySerializer());
+      var fxRates = driver.createInputTopic("fx.rates.v1",
+          new StringSerializer(), fxRateSerializer());
+      var trades = driver.createInputTopic("trades.raw.v1",
+          new LongSerializer(), tradeSerializer());
+      var enriched = driver.createOutputTopic("trades.enriched.v1",
+          new LongDeserializer(), enrichedTradeDeserializer());
+
+      counterparties.pipeInput(42L,
+          Counterparty.newBuilder().setId(42).setSanctioned(false).build());
+      fxRates.pipeInput("EUR/USD",
+          FxRate.newBuilder().setPair("EUR/USD").setRate(BigDecimal.valueOf(1.1)).build());
+
+      trades.pipeInput(42L, Trade.newBuilder()
+          .setId("t-1").setCounterpartyId(42).setPair("EUR/USD")
+          .setAmount(BigDecimal.valueOf(1000))
+          .setSide(Side.BUY)
+          .setSubmittedAt(Instant.now()).build());
+
+      var out = enriched.readKeyValue();
+      assertThat(out.key).isEqualTo(42L);
+      assertThat(out.value.valuationUsd()).isEqualByComparingTo("1100.0000");
+    }
+  }
+
+KEY POINT — TopologyTestDriver vs Testcontainers:
+  - TopologyTestDriver is a synchronous, in-memory simulator. No Kafka
+    broker. Fast, deterministic. Best for topology logic.
+  - Testcontainers spins up a real Kafka. Slower, but tests producer config,
+    serdes, transactional behavior end-to-end.
+  - Use both: TopologyTestDriver for every topology (fast feedback);
+    a few Testcontainers integration tests for the trade-service →
+    enrichment → screened path.
+
+==============================================================================
+APPENDIX A — COMMAND REFERENCE
+==============================================================================
+
+Kafka:
+  docker exec kafka-broker-1 kafka-topics.sh --bootstrap-server kafka-broker-1:9092 --list
+  docker exec kafka-broker-1 kafka-topics.sh --describe --topic trades.raw.v1
+  docker exec kafka-broker-1 kafka-console-consumer.sh \
+      --bootstrap-server kafka-broker-1:9092 \
+      --topic trades.enriched.v1 --from-beginning \
+      --formatter io.confluent.kafka.formatter.AvroMessageFormatter \
+      --property schema.registry.url=http://schema-registry:8085
+
+Schema Registry:
+  curl http://localhost:8085/subjects
+  curl http://localhost:8085/subjects/trades.raw.v1-value/versions/latest
+
+Kafka Connect:
+  curl http://localhost:8083/connectors
+  curl http://localhost:8083/connectors/debezium-counterparty/status
+  curl -X PUT -H "Content-Type: application/json" \
+      --data @connectors/debezium-counterparty.json \
+      http://localhost:8083/connectors/debezium-counterparty/config
+
+HDFS:
+  docker exec namenode hdfs dfs -ls /fx/topics/trades.raw.v1/
+  docker exec namenode hdfs dfs -du -h /fx
+  docker exec namenode hdfs fsck /fx/topics/trades.raw.v1 -files -blocks -locations
+  docker exec namenode hdfs dfsadmin -report
+
+YARN:
+  docker exec resourcemanager yarn application -list
+  docker exec resourcemanager yarn node -list
+
+Hive:
+  docker exec -it hive-server2 beeline -u jdbc:hive2://hive-server2:10000
+  beeline> SHOW PARTITIONS raw_trades;
+  beeline> EXPLAIN SELECT count(*) FROM raw_trades WHERE dt='2026-05-08';
+
+HBase:
+  docker exec -it hbase-master hbase shell
+  hbase> list
+  hbase> scan 'counterparty', { LIMIT => 5 }
+  hbase> get 'counterparty', "\x00\x00\x00\x00\x00\x00\x00\x2A"
+
+Spark:
+  docker exec resourcemanager spark-submit \
+      --master yarn --deploy-mode cluster \
+      --queue etl --class com.bank.fx.spark.DailyVolumesJob \
+      /opt/spark-jobs.jar 2026-05-08
+
+==============================================================================
+APPENDIX B — TROUBLESHOOTING NOTES
+==============================================================================
+
+- "UNKNOWN_TOPIC_OR_PARTITION" from producer: topic not yet provisioned.
+  Run scripts/provision-topics.sh first.
+
+- Streams app stuck in REBALANCING: usually stale state dir or mismatched
+  application id. `kafka-streams-application-reset.sh --application-id ...`
+  + delete `state.dir` content.
+
+- Connect connector FAILED status: GET .../status, look at trace.
+  90% of the time it's a converter mismatch (Avro vs JSON) or DLQ topic
+  not pre-created.
+
+- HDFS sink not writing files: check `flush.size` and `rotate.interval.ms`.
+  If the topic is low traffic, only `rotate.interval.ms` will trigger.
+
+- Hive `MSCK REPAIR` runs forever: Connect created thousands of small files.
+  Tune `flush.size` UP, or run a compaction job (`INSERT OVERWRITE` into
+  same table) periodically.
+
+- Spark "Job aborted due to stage failure: shuffle file lost": executor
+  killed by YARN due to memory. Increase `--executor-memory` or
+  `spark.executor.memoryOverhead`.
+
+- HBase region in transition forever: usually ZooKeeper connection lost.
+  Check zookeeper-hbase logs. Verify HBASE_MANAGES_ZK=false and
+  hbase.zookeeper.quorum points to the external ZK service.
+
+- MM2 not replicating: tasks.max=0 (compose typo) or topic regex doesn't
+  match. Inspect `kafka-connect` REST endpoint of MM2 worker:
+  http://mm2:8083/connectors
+
+==============================================================================
+END OF GUIDE
+==============================================================================

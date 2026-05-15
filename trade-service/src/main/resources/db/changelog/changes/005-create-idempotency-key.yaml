@@ -1,0 +1,31 @@
+databaseChangeLog:
+  - changeSet:
+      id: 005-create-idempotency-key
+      author: pavel
+      changes:
+        - createTable:
+            tableName: idempotency_key
+            schemaName: app
+            columns:
+              - column:
+                  name: key
+                  type: TEXT
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: response_body
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: response_status
+                  type: INT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false

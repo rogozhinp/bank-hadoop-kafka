@@ -1,0 +1,16 @@
+databaseChangeLog:
+  - include:
+      file: changes/001-create-schemas.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/002-create-counterparty.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/003-create-trade.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/004-create-fx-rate.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/005-create-idempotency-key.yaml
+      relativeToChangelogFile: true

@@ -1,0 +1,58 @@
+# Gradle
+.gradle/
+build/
+.kotlin/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# Java
+*.class
+hs_err_pid*
+replay_pid*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env
+*.local
+.env
+
+# Avro generated sources
+**/generated-main-avro-java/
+**/generated/avro/
+
+# Kafka / Streams local state
+state/
+streams-state/
+/var/lib/streams/
+
+# Hadoop / HDFS / Hive / HBase local data
+hadoop-data/
+namenode-data/
+datanode-*-data/
+hbase-data/
+zookeeper-data/
+*.log
+logs/
+derby.log
+metastore_db/
+
+# Spark
+spark-warehouse/
+spark-events/
+
+# Docker compose volumes
+volumes/
+
+# Connector plugin downloads
+connect-plugins/
+
+# end of file

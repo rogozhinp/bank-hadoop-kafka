@@ -1,0 +1,50 @@
+name: fx-stack
+
+# FX Settlement Pipeline observability layer.
+# Bring up alongside the main stack:
+#   docker compose -f docker-compose.yml -f observability/docker-compose.observability.yml up -d
+#
+# (or merged with the Hadoop stack:)
+#   docker compose -f docker-compose.yml -f docker-compose.hadoop.yml \
+#                  -f observability/docker-compose.observability.yml up -d
+#
+# Why a dedicated Prometheus rather than reusing the global host Prom on
+# :9090: this project is self-contained -- adding/removing it doesn't touch
+# scrape configs that other projects depend on. Joins fx-net so it can
+# resolve every container by hostname; published to the host on :9094
+# (host :9090 is the global Prom; :9092 is kafka-broker-1).
+
+networks:
+  fx-net:
+    external: true
+    name: fx-stack_fx-net
+
+services:
+  prometheus-fx:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus-fx
+    hostname: prometheus-fx
+    networks: [fx-net]
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-lifecycle"
+    volumes:
+      # Path is resolved against the first compose file's project directory,
+      # not this file's location -- so it must be relative to the repo root.
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-fx-data:/prometheus
+    ports:
+      - "9094:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  prometheus-fx-data:
